@@ -1,0 +1,28 @@
+// Windows resources for drivedoctor.exe: icon + version info (shown in Explorer, Task Manager).
+// Rebuild the prebuilt objects after editing: see build-resources.sh
+1 ICON "drivedoctor.ico"
+
+1 VERSIONINFO
+FILEVERSION 1,1,0,0
+PRODUCTVERSION 1,1,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "simple-drive-recovery"
+      VALUE "FileDescription", "DriveDoctor - SD card and USB drive diagnostics and repair"
+      VALUE "FileVersion", "1.1.0"
+      VALUE "InternalName", "drivedoctor"
+      VALUE "OriginalFilename", "drivedoctor.exe"
+      VALUE "ProductName", "DriveDoctor"
+      VALUE "ProductVersion", "1.1.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END
