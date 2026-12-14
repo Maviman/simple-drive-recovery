@@ -106,6 +106,7 @@ extern "system" {
     fn GetCurrentProcess() -> HANDLE;
     fn GetLogicalDrives() -> u32;
     fn GetWindowsDirectoryW(buf: *mut u16, size: u32) -> u32;
+    fn SetConsoleTitleW(title: *const u16) -> BOOL;
 }
 
 #[cfg(windows)]
@@ -1348,6 +1349,8 @@ fn pause_exit(code: i32) -> ! {
 
 fn main() {
     enable_colors();
+    let title = wide(&format!("DriveDoctor {}", env!("CARGO_PKG_VERSION")));
+    unsafe { SetConsoleTitleW(title.as_ptr()); }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h" || a == "/?") {
         println!("DriveDoctor {} - removable drive diagnostics and repair", env!("CARGO_PKG_VERSION"));

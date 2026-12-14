@@ -1,6 +1,6 @@
 [package]
 name = "drivedoctor"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Diagnostic and repair tool for SD cards and USB thumb drives (Windows)"
 

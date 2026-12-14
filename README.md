@@ -9,7 +9,9 @@ Diagnostic and repair tool for SD cards and USB thumb drives on Windows 10/11.
     target\release\drivedoctor.exe          # interactive menu, asks for admin rights
     target\release\drivedoctor.exe --list   # print removable drives and exit (read-only)
 
-Builds with the MSVC or GNU Windows toolchain. Press **Esc** to stop a running test.
+Builds with the MSVC or GNU Windows toolchain. It's a terminal program: double-click `drivedoctor.exe` and it opens in its own console window, titled "DriveDoctor", with a retro thumb-drive icon. The icon and version info come from `resources/` (prebuilt, so no resource compiler is needed; regenerate with `resources/build-resources.sh`).
+
+![icon](resources/icon-preview.png) Press **Esc** to stop a running test.
 
 PowerShell version: double-click `powershell\DriveDoctor.cmd`. It also writes logs to `powershell\logs\`.
 
