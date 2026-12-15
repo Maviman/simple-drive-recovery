@@ -3,8 +3,8 @@
 1 ICON "drivedoctor.ico"
 
 1 VERSIONINFO
-FILEVERSION 2,0,0,0
-PRODUCTVERSION 2,0,0,0
+FILEVERSION 2,1,0,0
+PRODUCTVERSION 2,1,0,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -14,11 +14,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "simple-drive-recovery"
       VALUE "FileDescription", "DriveDoctor - SD card and USB drive diagnostics, repair and file recovery"
-      VALUE "FileVersion", "2.0.0"
+      VALUE "FileVersion", "2.1.0"
       VALUE "InternalName", "drivedoctor"
       VALUE "OriginalFilename", "drivedoctor.exe"
       VALUE "ProductName", "DriveDoctor"
-      VALUE "ProductVersion", "2.0.0"
+      VALUE "ProductVersion", "2.1.0"
     END
   END
   BLOCK "VarFileInfo"

@@ -219,6 +219,10 @@ pub fn open_gui(g: Gui, letter: Option<char>) -> Result<(), String> {
         let lm = letter_map();
         let letters: Vec<char> = lm.iter().map(|x| x.0).collect();
         if letters.is_empty() { return Err("No lettered volumes.".into()); }
+        if !available() {
+            let a = prompt(&format!("Which drive ({})", letters.iter().map(|l| format!("{}:", l)).collect::<Vec<_>>().join(" "))).unwrap_or_default();
+            return a.trim().chars().next().map(|c| c.to_ascii_uppercase()).filter(|c| letters.contains(c)).ok_or_else(|| "Cancelled.".to_string());
+        }
         let labels: Vec<String> = lm.iter().map(|(l, dn, _)| {
             let v = volume_info(*l);
             format!("{}:  disk {}  {}  {}", l, dn, v.as_ref().map(|v| v.fs.as_str()).unwrap_or("?"), v.as_ref().map(|v| v.label.as_str()).unwrap_or(""))
