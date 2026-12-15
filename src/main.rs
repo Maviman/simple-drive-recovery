@@ -35,6 +35,8 @@ use std::ptr::{null, null_mut};
 use std::time::Instant;
 
 mod recover;
+mod tui;
+mod diag;
 
 // ===================================================================== Win32 FFI
 type HANDLE = *mut c_void;
@@ -116,6 +118,9 @@ extern "system" {
     fn GetLogicalDrives() -> u32;
     fn GetWindowsDirectoryW(buf: *mut u16, size: u32) -> u32;
     fn SetConsoleTitleW(title: *const u16) -> BOOL;
+    fn GetConsoleScreenBufferInfo(h: HANDLE, info: *mut c_void) -> BOOL;
+    fn FlushConsoleInputBuffer(h: HANDLE) -> BOOL;
+    fn GetConsoleWindow() -> *mut c_void;
 }
 
 #[cfg(windows)]
@@ -130,6 +135,8 @@ extern "system" {
 #[cfg(windows)]
 #[link(name = "shell32")]
 extern "system" {
+    fn SHFormatDrive(hwnd: *mut c_void, drive: u32, fmt_id: u32, options: u32) -> u32;
+    fn SHObjectProperties(hwnd: *mut c_void, kind: u32, name: *const u16, page: *const u16) -> BOOL;
     fn ShellExecuteW(hwnd: *mut c_void, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
 }
 
@@ -544,7 +551,31 @@ fn show_disks() -> Vec<DiskInfo> {
     disks
 }
 
+static mut PRESELECT_DISK: Option<u32> = None;
+static mut PRESELECT_LETTER: Option<char> = None;
+
+/// Points the next disk / volume prompt at a given disk (used by the diagnosis fixes).
+fn preselect(disk: Option<u32>, letter: Option<char>) {
+    unsafe { PRESELECT_DISK = disk; PRESELECT_LETTER = letter; }
+}
+fn take_preselected_disk() -> Option<u32> { unsafe { let v = PRESELECT_DISK; PRESELECT_DISK = None; v } }
+
 fn select_disk() -> Option<DiskInfo> {
+    if let Some(n) = take_preselected_disk() {
+        return match assert_safe(n) {
+            Ok(d) => { info(&format!("Disk {}: {}  [{}]  {}  {}", d.num, d.name(), bus_name(d.bus), fmt_bytes(d.size), d.letters_str())); Some(d) }
+            Err(e) => { bad(&e); None }
+        };
+    }
+    if tui::available() {
+        let disks = candidate_disks();
+        if disks.is_empty() { show_disks(); return None; }
+        let checks: Vec<(u32, Result<(), String>)> = disks.iter().map(|d| (d.num, if d.size == 0 { Err(format!("Disk {} has no media.", d.num)) } else { assert_safe(d.num).map(|_| ()) })).collect();
+        let i = tui::pick_disk("Choose a removable disk (USB / SD / MMC)", &disks, &|d| checks.iter().find(|c| c.0 == d.num).map(|c| c.1.clone()).unwrap_or(Ok(())))?;
+        let d = assert_safe(disks[i].num).ok()?;
+        info(&format!("Disk {}: {}  [{}]  {}  {}", d.num, d.name(), bus_name(d.bus), fmt_bytes(d.size), d.letters_str()));
+        return Some(d);
+    }
     let disks = show_disks();
     if disks.is_empty() { return None; }
     let ans = prompt("Disk number (blank = cancel)")?;
@@ -1334,8 +1365,20 @@ const PHOTOREC_URL: &str = "https://www.cgsecurity.org/wiki/TestDisk_Download";
 
 /// Any disk, internal ones included: recovery only reads the source.
 fn select_source_disk() -> Option<DiskInfo> {
+    if let Some(n) = take_preselected_disk() {
+        if let Some(d) = get_disk(n) { info(&format!("Disk {}: {}  [{}]  {}  {}", d.num, d.name(), bus_name(d.bus), fmt_bytes(d.size), d.letters_str())); return Some(d); }
+    }
     let disks = all_disks();
     let sys = system_letter();
+    if tui::available() {
+        let i = tui::pick_disk("Choose a disk (any disk, read-only use)", &disks, &|d| if d.size == 0 { Err(format!("Disk {} has no media.", d.num)) } else { Ok(()) })?;
+        let d = disks[i].clone();
+        info(&format!("Disk {}: {}  [{}]  {}  {}", d.num, d.name(), bus_name(d.bus), fmt_bytes(d.size), d.letters_str()));
+        if d.letters.iter().any(|(l, _)| *l == sys) {
+            warn("This is the Windows disk: Windows keeps writing to it, so deleted data gets overwritten quickly.");
+        }
+        return Some(d);
+    }
     println!();
     println!("  {:>4}  {:<30} {:<5} {:>10}  {:<5} {}", "Disk", "Name", "Bus", "Size", "Style", "Letters");
     println!("  {:>4}  {:<30} {:<5} {:>10}  {:<5} {}", "----", "----", "---", "----", "-----", "-------");
@@ -1567,6 +1610,7 @@ fn image_disk() {
 }
 
 fn recovery_menu() {
+    if tui::available() { tui::run_menu("Recover files", &recovery_sections()); return; }
     loop {
         println!();
         head("Recover deleted / lost files. The source disk is only read, never written.");
@@ -1617,6 +1661,9 @@ fn run_ps(script: &str) -> i32 {
 
 /// Picks one drive letter of a disk (asks when there are several).
 fn pick_letter(d: &DiskInfo) -> Option<char> {
+    if let Some(l) = unsafe { PRESELECT_LETTER } {
+        if d.letters.iter().any(|x| x.0 == l) { return Some(l); }
+    }
     if d.letters.is_empty() {
         warn("This disk has no mounted volume with a drive letter (use 'Assign a drive letter' first).");
         return None;
@@ -1783,6 +1830,7 @@ fn wt_zero_format() {
 }
 
 fn windows_tools_menu() {
+    if tui::available() { tui::run_menu("Windows disk tools", &tools_sections()); return; }
     loop {
         println!();
         head("Windows built-in disk tools (each shows the command it runs)");
@@ -1826,6 +1874,110 @@ fn windows_tools_menu() {
             _ => {}
         }
     }
+}
+
+
+// ===================================================================== TUI menu definitions
+fn main_sections() -> Vec<tui::Section> {
+    use tui::{item, Act, Gui, Risk, Section};
+    vec![
+        Section { title: "Drives", items: vec![
+            item("G", "Diagnose a drive", Risk::Read, "state, write protection, partitions, file systems, dirty bit, health counters, event log, read sample",
+                "Runs every read-only check on one disk, shows the raw results with OK / WARN / FAIL per check, then lists fixes for what it found. Tick the fixes you want and DriveDoctor runs them on that disk (anything that changes or erases data still asks first).", None, Act::Run(diag::diagnose)),
+            item("1", "List removable drives", Risk::Read, "IOCTL_STORAGE_QUERY_PROPERTY, IOCTL_DISK_GET_DRIVE_LAYOUT_EX",
+                "USB, SD and MMC disks with size, partition style, read-only/offline state and drive letters.", Some(Gui::DisksSettings), Act::Run(|| { show_disks(); })),
+            item("2", "Details and health report", Risk::Read, "IOCTLs, registry StorageDevicePolicies, wevtutil (disk errors, 7 days)",
+                "Disk, partition and volume info, 4 MiB alignment, unallocated space, the registry write-protect policy and recent disk driver errors (bad blocks, retries, surprise removal).", Some(Gui::EventLog), Act::Run(details)),
+            item("5", "Read surface scan", Risk::Read, "raw read of \\\\.\\PhysicalDriveN, 4 MiB chunks, per-sector retry",
+                "Reads every sector and counts unreadable ones. Nothing is written. Esc stops.", None, Act::Run(surface_scan)),
+        ]},
+        Section { title: "Repair", items: vec![
+            item("3", "Clear read-only / bring online", Risk::Change, "registry WriteProtect=0, diskpart attributes disk/volume clear readonly, online disk",
+                "Clears every software write-protect flag Windows knows about, brings the disk online, then proves it with a real write test. A physical lock switch or a controller in permanent read-only mode cannot be fixed by software.", Some(Gui::DiskMgmt), Act::Run(clear_read_only)),
+            item("4", "Repair file system", Risk::Change, "chkdsk X: /f /x",
+                "Fixes file system errors on each volume of the disk. Files are kept; damaged entries may end up in FOUND.000.", Some(Gui::Properties), Act::Run(repair_fs)),
+        ]},
+        Section { title: "Test (erases the disk)", items: vec![
+            item("6", "Quick fake-capacity probe (~1 min)", Risk::Erase, "64 KiB blocks on a power-of-two grid, write then read back",
+                "Detects counterfeit cards that wrap high addresses onto low ones or drop writes past their real size.", Some(Gui::DiskMgmt), Act::Run(probe)),
+            item("7", "Full write + verify (slow)", Risk::Erase, "every sector written with an offset-keyed pattern, then read back (H2testw / f3)",
+                "Measures real capacity, write/read speed and bad sectors. Can then create a partition limited to the verified-good region.", Some(Gui::DiskMgmt), Act::Run(full_test)),
+        ]},
+        Section { title: "Format and partition", items: vec![
+            item("8", "Wipe, repartition and format", Risk::Erase, "diskpart clean; create partition primary align=4096; format quick",
+                "Removes every partition (hidden/OEM ones too), creates one 4 MiB-aligned MBR partition and formats it FAT32 / exFAT / NTFS.", Some(Gui::DiskMgmt), Act::Run(|| reformat(None, 0))),
+            item("P", "Partitions: Disk Management", Risk::Window, "diskmgmt.msc",
+                "Windows' own partition editor: create, delete, shrink, extend, format, change letters, bring disks online.", None, Act::Gui(Gui::DiskMgmt)),
+            item("F", "Format a drive (Windows Format dialog)", Risk::Window, "SHFormatDrive",
+                "The same Format window as right-click > Format in Explorer. Untick Quick Format to have Windows write zeros to every sector.", None, Act::Gui(Gui::Format)),
+            item("O", "Defragment / TRIM: Optimize Drives", Risk::Window, "dfrgui.exe",
+                "Windows' Optimize Drives window: analyze, defragment hard disks, TRIM SSDs, and schedule it.", None, Act::Gui(Gui::Optimize)),
+        ]},
+        Section { title: "Recover", items: vec![
+            item("9", "Recover deleted / lost files", Risk::Read, "built-in undelete (FAT/exFAT/NTFS), winfr, PhotoRec, TestDisk",
+                "Any disk, internal ones included. The source is only read; recovered files go to another drive.", None, Act::Sub("Recover files", recovery_sections)),
+        ]},
+        Section { title: "More", items: vec![
+            item("T", "Windows built-in disk tools", Risk::Read, "Storage cmdlets, fsutil, chkdsk, winsat, robocopy, cipher, convert, pnputil",
+                "15 built-in Windows commands for disks and volumes, each shown before it runs.", None, Act::Sub("Windows disk tools", tools_sections)),
+            item("D", "Device Manager", Risk::Window, "devmgmt.msc", "Driver and device state for card readers and USB controllers.", None, Act::Gui(Gui::DeviceMgr)),
+            item("C", "Disk Cleanup", Risk::Window, "cleanmgr.exe /d X", "Windows' Disk Cleanup for one drive: temp files, Recycle Bin, old updates.", None, Act::Gui(Gui::Cleanup)),
+            item("Q", "Quit", Risk::Read, "", "Leave DriveDoctor.", None, Act::Quit),
+        ]},
+    ]
+}
+
+fn recovery_sections() -> Vec<tui::Section> {
+    use tui::{item, Act, Gui, Risk, Section};
+    vec![
+        Section { title: "Built-in (keeps names and folders)", items: vec![
+            item("1", "Undelete from a disk", Risk::Read, "MFT / FAT / exFAT directory walk + optional deep scan of every sector",
+                "Deleted files and folders on FAT12/16/32, exFAT and NTFS, Recycle Bin contents with their original paths. The deep scan finds files after a quick format and lost partitions. Output must be on another drive.", None, Act::Run(builtin_undelete)),
+            item("6", "Undelete from an image file", Risk::Read, "same engine on a .img / .dd / .bin",
+                "Use with option 5: image a failing card once, then recover from the image.", None, Act::Run(undelete_image_prompt)),
+            item("5", "Image a failing disk to a file", Risk::Read, "sequential raw read, unreadable sectors written as zeros",
+                "Reads the disk once and saves a raw image on another drive.", None, Act::Run(image_disk)),
+        ]},
+        Section { title: "External tools", items: vec![
+            item("2", "Windows File Recovery", Risk::Read, "winfr X: D: /regular | /extensive [/n filter]",
+                "Microsoft's command-line recovery (Store app). NTFS: regular or extensive. FAT/exFAT: extensive only (signature based, names mostly lost).", None, Act::Run(run_winfr)),
+            item("3", "PhotoRec (signature carving)", Risk::Read, "photorec_win /d <dest>\\recup_dir \\\\.\\PhysicalDriveN",
+                "Finds ~480 file types by content. Works after formats and on corrupted media; no names or folders.", Some(Gui::QPhotoRec), Act::Run(run_photorec)),
+            item("4", "TestDisk (lost partitions)", Risk::Change, "testdisk_win /log \\\\.\\PhysicalDriveN",
+                "Finds lost partitions and can browse deleted files. Its Write step rewrites the partition table.", Some(Gui::DiskMgmt), Act::Run(run_testdisk)),
+            item("7", "QPhotoRec (PhotoRec window)", Risk::Window, "qphotorec_win.exe", "PhotoRec's graphical version, if it is next to drivedoctor.exe.", None, Act::Gui(Gui::QPhotoRec)),
+        ]},
+    ]
+}
+
+fn tools_sections() -> Vec<tui::Section> {
+    use tui::{item, Act, Gui, Risk, Section};
+    vec![
+        Section { title: "Read-only, any disk", items: vec![
+            item("1", "Health / reliability counters", Risk::Read, "Get-PhysicalDisk | Get-StorageReliabilityCounter",
+                "Health status, temperature, wear, read/write error totals, power-on hours. SD cards and most USB sticks expose none.", Some(Gui::DisksSettings), Act::Run(wt_health)),
+            item("2", "File system details", Risk::Read, "fsutil fsinfo volumeinfo / sectorinfo / ntfsinfo, fsutil dirty query",
+                "Cluster and sector sizes (logical vs physical), MFT location, dirty bit, NTFS self-healing state.", None, Act::Run(wt_fsinfo)),
+            item("3", "All volumes, incl. without letters", Risk::Read, "Get-Volume; mountvol", "Every volume Windows knows, with its GUID path.", Some(Gui::DiskMgmt), Act::Run(wt_volumes)),
+            item("4", "Check file system (no changes)", Risk::Read, "chkdsk X: /scan  (NTFS)   chkdsk X:  (FAT/exFAT)", "Reports problems without fixing them.", Some(Gui::Properties), Act::Run(wt_check_readonly)),
+            item("5", "Read speed benchmark", Risk::Read, "winsat disk -drive X", "Sequential and random read speed.", None, Act::Run(wt_benchmark)),
+            item("6", "BitLocker status", Risk::Read, "manage-bde -status X:", "Encryption state and protectors.", Some(Gui::BitLocker), Act::Run(wt_bitlocker)),
+            item("7", "Copy all files off a flaky card", Risk::Read, "robocopy X:\\ <dest> /E /R:2 /W:1 /COPY:DAT /DCOPY:T /XJ /LOG:",
+                "File-level rescue copy that retries bad reads and keeps going.", None, Act::Run(wt_robocopy)),
+        ]},
+        Section { title: "Changes the disk", items: vec![
+            item("8", "Assign / change drive letter", Risk::Change, "Set-Partition -NewDriveLetter; Add-PartitionAccessPath -AssignDriveLetter", "Gives a volume a letter, or a different one.", Some(Gui::DiskMgmt), Act::Run(wt_letter)),
+            item("9", "Change volume label", Risk::Change, "Set-Volume -NewFileSystemLabel", "Renames the volume.", Some(Gui::Properties), Act::Run(wt_label)),
+            item("A", "Repair + bad-sector scan", Risk::Change, "chkdsk X: /r /x", "Fixes the file system and reads every cluster, moving data off unreadable ones.", Some(Gui::Properties), Act::Run(wt_chkdsk_r)),
+            item("B", "Convert FAT32 to NTFS", Risk::Change, "convert X: /FS:NTFS /X", "In place, files kept. No way back except reformatting.", Some(Gui::DiskMgmt), Act::Run(wt_convert)),
+            item("C", "Optimize: analyze / TRIM / defrag", Risk::Change, "Optimize-Volume -Analyze | -ReTrim | -Defrag", "Same engine as the Optimize Drives window.", Some(Gui::Optimize), Act::Run(wt_optimize)),
+            item("D", "Restart the drive / card reader", Risk::Change, "pnputil /restart-device <PNPDeviceID>", "Soft unplug/replug of the disk's device node.", Some(Gui::DeviceMgr), Act::Run(wt_reset_reader)),
+        ]},
+        Section { title: "Destroys data", items: vec![
+            item("E", "Wipe free space (deleted files)", Risk::Erase, "cipher /w:X:\\", "Overwrites all free space three times: existing files stay, deleted files become unrecoverable.", Some(Gui::DiskMgmt), Act::Run(wt_wipe_free)),
+            item("F", "Full format with zero pass", Risk::Erase, "format X: /FS:<fs> /P:1", "Writes zeros to every sector, then formats.", Some(Gui::Format), Act::Run(wt_zero_format)),
+        ]},
+    ]
 }
 
 // ===================================================================== elevation and main
@@ -1891,6 +2043,12 @@ fn main() {
         pause_exit(1);
     }
 
+    if tui::available() {
+        tui::enter();
+        tui::run_menu("Main menu", &main_sections());
+        tui::leave();
+        return;
+    }
     println!();
     head(&format!("DriveDoctor {} - removable drive diagnostics and repair", env!("CARGO_PKG_VERSION")));
     println!("  {}", paint("36", "Only USB / SD / MMC disks are listed; the Windows disk is always refused. Esc stops a running test."));
@@ -1905,6 +2063,7 @@ fn main() {
         warn("6  Quick fake-capacity probe (~1 min)        ERASES");
         warn("7  Full write + verify test (slow)           ERASES");
         warn("8  Wipe, repartition and format              ERASES");
+        good("G  Diagnose a drive (report + pick fixes)    read-only");
         good("9  Recover deleted / lost files (any disk)  read-only");
         info("T  Windows built-in disk tools (health, fsutil, chkdsk, robocopy, cipher, ...)");
         info("Q  Quit");
@@ -1921,6 +2080,7 @@ fn main() {
             "7" => full_test(),
             "8" => reformat(None, 0),
             "9" => recovery_menu(),
+            "G" => diag::diagnose(),
             "T" => windows_tools_menu(),
             "Q" => break,
             _ => {}

@@ -16,6 +16,41 @@ Builds with the MSVC or GNU Windows toolchain. It's a terminal program: double-c
 
 PowerShell version: double-click `powershell\DriveDoctor.cmd`. It also writes logs to `powershell\logs\`.
 
+## Interface (2.0)
+
+On Windows 10/11 consoles DriveDoctor runs as a full-screen terminal UI: sections on the left
+(Drives, Repair, Test, Format and partition, Recover, More), a details pane on the right that shows
+what the highlighted action does and the exact command or IOCTL it runs, and a status bar.
+
+- **Up / Down / mouse wheel** move, **Enter** or **click** runs, the shortcut key (1-9, letters) jumps
+  straight to an item, **Esc** goes back, **Q** quits.
+- **\*** marks items that have a Windows window. **W** opens it for the highlighted item:
+  Disk Management (partitions), Optimize Drives (defragment / TRIM), the Format dialog,
+  drive Properties > Tools (error checking), Device Manager, BitLocker, Event Viewer, Disk Cleanup,
+  Settings > Disks & volumes, QPhotoRec.
+- Anything that **changes** or **erases** data first shows a dialog whose default button opens the
+  matching Windows window; *Continue in DriveDoctor* goes on to the usual checks (`ERASE <n>`).
+- Disks are chosen in a full-screen picker with a volume summary (file system, label, used space);
+  disks DriveDoctor would refuse are greyed out with the reason.
+
+Consoles without VT support fall back to the numbered menu of 1.x.
+
+## Diagnose a drive (G)
+
+Runs every read-only check on one disk and shows the raw results with **OK / INFO / WARN / FAIL**:
+device identity, capacity plausibility, disk read-only/offline attributes, the registry WriteProtect
+policy, partition table, 4 MiB alignment, unallocated space, partitions running past the end of the
+disk, each volume's file system, free space and dirty bit (`FSCTL_IS_VOLUME_DIRTY`), health and
+reliability counters (`Get-PhysicalDisk`), disk driver errors in the System log, and a scattered raw
+read sample (64 MiB quick, 1 GiB thorough; thorough also runs a read-only `chkdsk` per volume).
+
+Below the results is a checklist of fixes derived from the findings (clear read-only, chkdsk /f or /r,
+recover files first, image the disk, surface scan, reformat, fake-capacity probe, assign a letter,
+restart the reader...). Tick with **Space**, **Enter** runs the ticked ones on that disk, then the
+diagnosis runs again. Fixes that change data ask Y / W (open the Windows window instead) / N first;
+erasing fixes still need `ERASE <n>`; fixes that need a removable disk are disabled on internal ones.
+**S** saves the report as text in `logs\`.
+
 ## Safety rails
 
 - Only disks with bus type **USB, SD or MMC** are listed or accepted.
