@@ -461,7 +461,11 @@ fn gate(it: &Item) -> Gate {
     let mut sel = 0usize;
     loop {
         let (w, h, _) = term_size();
-        let bw = 70.min(w - 4);
+        let labels: Vec<String> = opts.iter().map(|o| format!(" {} ", o.0)).collect();
+        let row_w = labels.iter().map(|l| width(l)).sum::<usize>() + 2 * (labels.len() - 1);
+        // wide enough for the buttons on one row when the console allows it, else stack them
+        let bw = (row_w + 8).max(64).min(w.saturating_sub(4));
+        let stacked = row_w + 6 > bw;
         let text = if it.risk == Risk::Erase {
             "This ERASES data. DriveDoctor only accepts USB/SD/MMC disks for it and asks you to type ERASE <disk number> before anything is written."
         } else {
@@ -470,24 +474,27 @@ fn gate(it: &Item) -> Gate {
         let mut lines = wrap(text, bw - 6);
         if let Some(g) = g {
             lines.push(String::new());
-            lines.extend(wrap(&format!("Windows has its own window for this: {}. Use it if you prefer to see the disk layout before anything changes.", g.name()), bw - 6));
+            lines.extend(wrap(&format!("Windows has its own window for this: {}. Use it if you would rather do this step in Windows itself.", g.name()), bw - 6));
         }
-        let bh = lines.len() + 6;
+        let btn_rows = if stacked { labels.len() } else { 1 };
+        // border, blank, text, blank, buttons, blank, border
+        let bh = lines.len() + btn_rows + 5;
         let top = (h.saturating_sub(bh)) / 2;
         let left = (w.saturating_sub(bw)) / 2;
         let col = if it.risk == Risk::Erase { "1;31" } else { "33" };
         let mut f = Frame { s: String::new() };
         boxed(&mut f, top, left, bw, bh, it.title, col);
         for (i, l) in lines.iter().enumerate() { f.at(top + 2 + i, left + 3, &fit(l, bw - 6)); }
-        let mut x = left + 3;
-        let by = top + bh - 2;
-        let mut hits = Vec::new();
-        for (i, (label, _)) in opts.iter().enumerate() {
-            let t = format!(" {} ", label);
-            let s = if i == sel { format!("\x1b[30;46m{}\x1b[0m", t) } else { format!("\x1b[37;100m{}\x1b[0m", t) };
-            f.at(by, x, &s);
-            hits.push((x, x + width(&t), i));
-            x += width(&t) + 2;
+        let by0 = top + 3 + lines.len();
+        let mut hits: Vec<(usize, usize, usize, usize)> = Vec::new(); // (row, x0, x1, index)
+        let mut x = if stacked { left + 3 } else { left + (bw - row_w) / 2 };
+        for (i, t) in labels.iter().enumerate() {
+            let t = fit(t, bw - 6);
+            let row = if stacked { by0 + i } else { by0 };
+            let s = if i == sel { format!("\x1b[30;46m{}\x1b[0m", t) } else { format!("\x1b[97;100m{}\x1b[0m", t) };
+            f.at(row, x, &s);
+            hits.push((row, x, x + width(&t), i));
+            if !stacked { x += width(&t) + 2; }
         }
         f.flush();
         match read_key() {
@@ -495,8 +502,8 @@ fn gate(it: &Item) -> Gate {
             Key::Right | Key::Down | Key::Tab => sel = (sel + 1) % opts.len(),
             Key::Enter => return std::mem::replace(&mut opts[sel].1, Gate::Cancel),
             Key::Esc => return Gate::Cancel,
-            Key::Click(cx, cy, _) if cy == by => {
-                if let Some(&(_, _, i)) = hits.iter().find(|(a, b, _)| cx >= *a && cx < *b) {
+            Key::Click(cx, cy, _) => {
+                if let Some(&(_, _, _, i)) = hits.iter().find(|(r, a, b, _)| cy == *r && cx >= *a && cx < *b) {
                     return std::mem::replace(&mut opts[i].1, Gate::Cancel);
                 }
             }
