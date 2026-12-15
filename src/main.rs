@@ -239,6 +239,35 @@ const LARGE_DISK_WARN: u64 = 512 * GIB;
 /// external HDDs/SSDs and refused unless started with --allow-large-fixed.
 const FIXED_MEDIA_LIMIT: u64 = 256 * GIB;
 static mut ALLOW_LARGE_FIXED: bool = false;
+/// One disk (number + serial) the user unlocked in-app for this run, after the heavy warning.
+static LARGE_FIXED_OVERRIDE: std::sync::Mutex<Option<(u32, String)>> = std::sync::Mutex::new(None);
+
+/// In-app override for the large fixed-disk refusal: loud warning, then a typed confirmation.
+/// Unlocks only this disk (number + serial) for the rest of the run. Erase steps still ask 'ERASE n'.
+fn override_large_fixed(d: &DiskInfo) -> bool {
+    println!();
+    bad("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
+    bad(&format!("DISK {} LOOKS LIKE AN EXTERNAL HARD DISK / SSD, NOT A CARD OR THUMB DRIVE", d.num));
+    bad("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
+    bad(&format!("Disk {}: {}  [{}]  {}  serial {}", d.num, d.name(), bus_name(d.bus), fmt_bytes(d.size), d.serial));
+    for (l, _) in &d.letters {
+        match volume_info(*l) {
+            Some(v) => bad(&format!("Mounted as {}:  {}  '{}'  {} used of {}", l, v.fs, v.label,
+                fmt_bytes(v.total.saturating_sub(v.free)), fmt_bytes(v.total))),
+            None => bad(&format!("Mounted as {}:", l)),
+        }
+    }
+    warn("It reports fixed media and is larger than 256 GiB, so DriveDoctor refuses it by default.");
+    warn("Overriding lets repair/erase actions touch it. ANYTHING ON IT CAN BE PERMANENTLY DELETED,");
+    warn("including backups, projects or programs stored there. There is no undo.");
+    warn("For a plain hard-disk wipe, 'Wipe a hard disk' (H) is the intended route.");
+    let expect = format!("OVERRIDE {}", d.num);
+    let ans = prompt(&format!("Type '{}' to unlock this disk for this run (anything else cancels)", expect)).unwrap_or_default();
+    if !ans.eq_ignore_ascii_case(&expect) { warn("Not overridden."); return false; }
+    if let Ok(mut o) = LARGE_FIXED_OVERRIDE.lock() { *o = Some((d.num, d.serial.clone())); }
+    warn(&format!("Disk {} unlocked for this run. You will still be asked to confirm before anything is erased.", d.num));
+    true
+}
 
 // ===================================================================== handles and buffers
 struct Handle(HANDLE);
@@ -357,6 +386,7 @@ impl DiskInfo {
     fn is_removable(&self) -> bool { self.removable_media || self.media_type == 11 }
     fn blocked_as_fixed(&self) -> bool {
         !self.is_removable() && self.size > FIXED_MEDIA_LIMIT && !unsafe { ALLOW_LARGE_FIXED }
+            && !LARGE_FIXED_OVERRIDE.lock().map(|o| o.as_ref() == Some(&(self.num, self.serial.clone()))).unwrap_or(false)
     }
     fn sector_size(&self) -> u64 {
         let s = self.sector as u64;
@@ -491,7 +521,7 @@ fn file_exists(p: &str) -> bool {
 /// Re-reads the disk and refuses anything that is not plainly a removable USB/SD/MMC disk.
 fn assert_safe(n: u32) -> Result<DiskInfo, String> {
     let d = get_disk(n).ok_or(format!("Disk {} not found.", n))?;
-    if d.blocked_as_fixed() {
+    if d.blocked_as_fixed() && !override_large_fixed(&d) {
         return Err(format!(
             "Disk {} ({}, {}) reports fixed media and is larger than 256 GiB: this looks like an external HDD/SSD, not a card or thumb drive. Refusing. (Start with --allow-large-fixed to override.)",
             n, d.name(), fmt_bytes(d.size)));
