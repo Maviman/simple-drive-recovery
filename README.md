@@ -16,6 +16,25 @@ Builds with the MSVC or GNU Windows toolchain. It's a terminal program: double-c
 
 PowerShell version: double-click `powershell\DriveDoctor.cmd`. It also writes logs to `powershell\logs\`.
 
+## Interface (2.0)
+
+On Windows 10/11 consoles DriveDoctor runs as a full-screen terminal UI: sections on the left
+(Drives, Repair, Test, Format and partition, Recover, More), a details pane on the right that shows
+what the highlighted action does and the exact command or IOCTL it runs, and a status bar.
+
+- **↑ ↓ / mouse wheel** move, **Enter** or **click** runs, the shortcut key (1-9, letters) jumps
+  straight to an item, **Esc** goes back, **Q** quits.
+- **↗** marks items that have a Windows window. **W** opens it for the highlighted item:
+  Disk Management (partitions), Optimize Drives (defragment / TRIM), the Format dialog,
+  drive Properties > Tools (error checking), Device Manager, BitLocker, Event Viewer, Disk Cleanup,
+  Settings > Disks & volumes, QPhotoRec.
+- Anything that **changes** or **erases** data first shows a dialog whose default button opens the
+  matching Windows window; *Continue in DriveDoctor* goes on to the usual checks (`ERASE <n>`).
+- Disks are chosen in a full-screen picker with a volume summary (file system, label, used space);
+  disks DriveDoctor would refuse are greyed out with the reason.
+
+Consoles without VT support fall back to the numbered menu of 1.x.
+
 ## Safety rails
 
 - Only disks with bus type **USB, SD or MMC** are listed or accepted.
