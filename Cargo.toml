@@ -1,8 +1,8 @@
 [package]
 name = "drivedoctor"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
-description = "Diagnostic and repair tool for SD cards and USB thumb drives (Windows)"
+description = "Diagnostic, repair and file recovery tool for SD cards, USB drives and disks (Windows)"
 
 # No external crates: all Windows APIs are declared by hand in src/main.rs.
 [dependencies]

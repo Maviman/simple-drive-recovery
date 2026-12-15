@@ -12,8 +12,12 @@
 //!   6  Quick fake-capacity probe                           ERASES
 //!   7  Full write + verify of every sector (H2testw / f3)  ERASES
 //!   8  Wipe, repartition (MBR, 4 MiB aligned), format      ERASES
+//!   9  Recover deleted / lost files (any disk, read-only): built-in undelete for
+//!      FAT/exFAT/NTFS with a deep scan for formatted drives, plus launchers for
+//!      Windows File Recovery, PhotoRec and TestDisk, and disk imaging
 //!
-//! Command line: `drivedoctor --list` prints the drive list and exits.
+//! Command line: `drivedoctor --list` prints the drive list and exits;
+//! `drivedoctor --undelete-image <file>` runs the undelete on a disk image.
 
 #![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 #![allow(non_snake_case, clippy::upper_case_acronyms)]
@@ -26,6 +30,8 @@ use std::io::{self, BufRead, Write};
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use std::time::Instant;
+
+mod recover;
 
 // ===================================================================== Win32 FFI
 type HANDLE = *mut c_void;
@@ -1320,6 +1326,270 @@ fn full_test() {
     info("Disk left blank (uninitialized).");
 }
 
+// ===================================================================== file recovery (read-only)
+const PHOTOREC_URL: &str = "https://www.cgsecurity.org/wiki/TestDisk_Download";
+
+/// Any disk, internal ones included: recovery only reads the source.
+fn select_source_disk() -> Option<DiskInfo> {
+    let disks = all_disks();
+    let sys = system_letter();
+    println!();
+    println!("  {:>4}  {:<30} {:<5} {:>10}  {:<5} {}", "Disk", "Name", "Bus", "Size", "Style", "Letters");
+    println!("  {:>4}  {:<30} {:<5} {:>10}  {:<5} {}", "----", "----", "---", "----", "-----", "-------");
+    for d in &disks {
+        let mut name = d.name();
+        if name.len() > 30 { name.truncate(30); }
+        let size = if d.size > 0 { fmt_bytes(d.size) } else { "no media".into() };
+        let tag = if d.letters.iter().any(|(l, _)| *l == sys) { paint("93", "  (Windows disk)") } else { String::new() };
+        println!("  {:>4}  {:<30} {:<5} {:>10}  {:<5} {}{}", d.num, name, bus_name(d.bus), size, d.style_str(), d.letters_str(), tag);
+    }
+    println!();
+    let ans = prompt("Source disk number (blank = cancel)")?;
+    if ans.is_empty() { return None; }
+    let n: u32 = match ans.parse() { Ok(n) => n, Err(_) => { warn("Not a number."); return None; } };
+    match disks.into_iter().find(|d| d.num == n) {
+        Some(d) if d.size == 0 => { warn(&format!("Disk {} has no media.", n)); None }
+        Some(d) => {
+            if d.letters.iter().any(|(l, _)| *l == sys) {
+                warn("This is the Windows disk: Windows keeps writing to it, so deleted data gets overwritten quickly.");
+                warn("Stop using the PC as much as possible and save recovered files to another drive.");
+            }
+            Some(d)
+        }
+        None => { bad(&format!("Disk {} not found.", n)); None }
+    }
+}
+
+/// Drive letter of an absolute path like `E:\x` (None for UNC/relative).
+fn path_letter(p: &std::path::Path) -> Option<char> {
+    let s = p.to_string_lossy();
+    let s = s.trim_start_matches(r"\\?\");
+    let mut it = s.chars();
+    match (it.next(), it.next()) { (Some(l), Some(':')) if l.is_ascii_alphabetic() => Some(l.to_ascii_uppercase()), _ => None }
+}
+
+/// Refuses an output folder that lives on the source disk (or is the source image).
+fn check_dest(dest: &std::path::Path, src_disk: Option<u32>, src_image: Option<&str>) -> Result<(), String> {
+    let abs = if dest.is_absolute() { dest.to_path_buf() } else { std::env::current_dir().map(|c| c.join(dest)).unwrap_or(dest.to_path_buf()) };
+    if let Some(img) = src_image {
+        if let (Ok(a), Ok(b)) = (std::fs::canonicalize(img), std::fs::canonicalize(&abs)) {
+            if b.starts_with(&a) { return Err("The output folder cannot be the source image.".into()); }
+        }
+    }
+    let Some(l) = path_letter(&abs) else {
+        if abs.to_string_lossy().starts_with(r"\\") { return Ok(()); } // network share
+        return Err("Give a full path with a drive letter, e.g. D:\\Recovered".into());
+    };
+    if !file_exists(&format!(r"{}:\", l)) { return Err(format!("Drive {}: does not exist.", l)); }
+    if let Some(n) = src_disk {
+        if let Some((_, dn, _)) = letter_map().into_iter().find(|(x, _, _)| *x == l) {
+            if dn == n {
+                return Err(format!("{}: is on the disk you are recovering from. Writing there would overwrite the deleted data. Pick another drive.", l));
+            }
+        }
+    }
+    std::fs::create_dir_all(&abs).map_err(|e| format!("Cannot create {}: {}", abs.display(), e))?;
+    if let Some(v) = volume_info(l) { info(&format!("{}: has {} free.", l, fmt_bytes(v.free))); }
+    Ok(())
+}
+
+fn open_source(d: &DiskInfo) -> Option<recover::Disk> {
+    let label = format!("disk {} {}", d.num, d.name());
+    match recover::Disk::open(&format!(r"\\.\PhysicalDrive{}", d.num), d.size, d.sector_size(), label) {
+        Ok(x) => Some(x),
+        Err(e) => { bad(&format!("Cannot open disk {} for reading: {}", d.num, e)); None }
+    }
+}
+
+fn builtin_undelete() {
+    let Some(d) = select_source_disk() else { return };
+    let Some(mut src) = open_source(&d) else { return };
+    let n = d.num;
+    recover::session(&mut src, &|p| check_dest(p, Some(n), None));
+}
+
+fn undelete_image(img: &str) {
+    match recover::Disk::open(img, 0, 512, img.to_string()) {
+        Ok(mut src) => {
+            // the image may sit on any disk: only refuse writing next to/into the image's own disk
+            let disk = path_letter(std::path::Path::new(img)).and_then(|l| letter_map().into_iter().find(|(x, _, _)| *x == l)).map(|x| x.1);
+            if disk.is_some() { info("Recovered files may not go to the drive holding the image."); }
+            recover::session(&mut src, &|p| check_dest(p, disk, Some(img)));
+        }
+        Err(e) => bad(&format!("Cannot open {}: {}", img, e)),
+    }
+}
+
+fn undelete_image_prompt() {
+    let Some(p) = prompt("Image file (full path)") else { return };
+    let p = p.trim().trim_matches('"').to_string();
+    if !p.is_empty() { undelete_image(&p); }
+}
+
+/// Finds a tool on PATH, next to drivedoctor.exe, or in a testdisk-* folder next to it.
+fn find_tool(exe: &str) -> Option<std::path::PathBuf> {
+    if let Ok(me) = std::env::current_exe() {
+        if let Some(dir) = me.parent() {
+            let p = dir.join(exe);
+            if p.exists() { return Some(p); }
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                    if name.starts_with("testdisk") && e.path().is_dir() {
+                        let p = e.path().join(exe);
+                        if p.exists() { return Some(p); }
+                    }
+                }
+            }
+        }
+    }
+    let out = Command::new("where.exe").arg(exe).output().ok()?;
+    if !out.status.success() { return None; }
+    let s = String::from_utf8_lossy(&out.stdout);
+    s.lines().next().map(|l| std::path::PathBuf::from(l.trim()))
+}
+
+fn ask_dest(src: &DiskInfo) -> Option<std::path::PathBuf> {
+    let p = prompt("Output folder on a DIFFERENT drive (e.g. D:\\Recovered)")?;
+    let p = p.trim().trim_matches('"');
+    if p.is_empty() { return None; }
+    let pb = std::path::PathBuf::from(p);
+    match check_dest(&pb, Some(src.num), None) { Ok(()) => Some(pb), Err(e) => { bad(&e); None } }
+}
+
+fn run_winfr() {
+    let Some(tool) = find_tool("winfr.exe") else {
+        warn("Windows File Recovery (winfr) is not installed. It is a free Microsoft Store app.");
+        if yes_default("Open its Store page now? [Y/n]") {
+            let _ = Command::new("cmd.exe").args(["/c", "start", "", "ms-windows-store://pdp/?ProductId=9N26S50LN705"]).status();
+        }
+        return;
+    };
+    let Some(d) = select_source_disk() else { return };
+    if d.letters.is_empty() {
+        warn("winfr needs a drive letter on the source. This disk has none (RAW/no partition): use the built-in undelete or PhotoRec.");
+        return;
+    }
+    let l = if d.letters.len() == 1 { d.letters[0].0 } else {
+        let Some(a) = prompt(&format!("Which volume ({})", d.letters_str())) else { return };
+        match a.chars().next().map(|c| c.to_ascii_uppercase()) { Some(c) if d.letters.iter().any(|x| x.0 == c) => c, _ => { warn("Not one of the listed letters."); return; } }
+    };
+    let fs = volume_info(l).map(|v| v.fs).unwrap_or_default();
+    let mode = if fs.eq_ignore_ascii_case("NTFS") {
+        info("NTFS: /regular finds recently deleted files from the MFT; /extensive also scans for files after a format or corruption.");
+        if no_default("Use /extensive? [y/N]") { "/extensive" } else { "/regular" }
+    } else {
+        info(&format!("{}: winfr only supports /extensive mode on FAT/exFAT (signature based; original names are mostly lost).", if fs.is_empty() { "RAW" } else { &fs }));
+        "/extensive"
+    };
+    let Some(dest) = ask_dest(&d) else { return };
+    let Some(dl) = path_letter(&dest) else { warn("winfr needs a destination drive letter."); return };
+    let filter = prompt("Name filter, e.g. *.jpg or \\DCIM\\ (blank = everything)").unwrap_or_default();
+    let mut cmd = Command::new(&tool);
+    cmd.arg(format!("{}:", l)).arg(format!("{}:", dl)).arg(mode);
+    if !filter.trim().is_empty() { cmd.arg("/n").arg(filter.trim()); }
+    info(&format!("Running: winfr {}: {}: {}{}", l, dl, mode, if filter.trim().is_empty() { String::new() } else { format!(" /n {}", filter.trim()) }));
+    info("winfr writes a Recovery_<date> folder on the destination drive. Ctrl+C stops it.");
+    match cmd.status() {
+        Ok(s) => info(&format!("winfr finished (exit {}).", s.code().unwrap_or(-1))),
+        Err(e) => bad(&format!("Could not start winfr: {}", e)),
+    }
+}
+
+fn testdisk_missing(exe: &str) {
+    warn(&format!("{} not found. Download TestDisk & PhotoRec (free, open source) from:", exe));
+    info(PHOTOREC_URL);
+    info("Extract the zip next to drivedoctor.exe (the testdisk-7.x folder is found automatically) or put it on PATH.");
+    if yes_default("Open the download page now? [Y/n]") {
+        let _ = Command::new("cmd.exe").args(["/c", "start", "", PHOTOREC_URL]).status();
+    }
+}
+
+fn run_photorec() {
+    let Some(tool) = find_tool("photorec_win.exe") else { testdisk_missing("photorec_win.exe"); return };
+    let Some(d) = select_source_disk() else { return };
+    let Some(dest) = ask_dest(&d) else { return };
+    let out = dest.join("recup_dir");
+    info("PhotoRec finds files by their content signatures (JPEG, MP4, PDF, Office, RAW photos, ~480 types).");
+    info("It works after a format or on a corrupted card, but file names and folders are not recovered.");
+    info("In PhotoRec: pick the partition (or 'No partition' for the whole disk), then [Search]. It only reads the source.");
+    let _ = prompt("Press Enter to start PhotoRec");
+    let r = Command::new(&tool).current_dir(&dest)
+        .args(["/log", "/d"]).arg(&out).arg(format!(r"\\.\PhysicalDrive{}", d.num)).status();
+    match r {
+        Ok(_) => info(&format!("PhotoRec closed. Files are in {}.N folders; photorec.log is in {}.", out.display(), dest.display())),
+        Err(e) => bad(&format!("Could not start PhotoRec: {}", e)),
+    }
+}
+
+fn run_testdisk() {
+    let Some(tool) = find_tool("testdisk_win.exe") else { testdisk_missing("testdisk_win.exe"); return };
+    let Some(d) = select_source_disk() else { return };
+    warn("TestDisk can WRITE a new partition table. Analyse / Quick Search / list files (P) and copy (C) only read;");
+    warn("only choose [Write] if you really want to restore the partition table on this disk.");
+    let _ = prompt("Press Enter to start TestDisk");
+    if let Err(e) = Command::new(&tool).args(["/log"]).arg(format!(r"\\.\PhysicalDrive{}", d.num)).status() {
+        bad(&format!("Could not start TestDisk: {}", e));
+    }
+}
+
+/// Copies the whole disk to an image file (unreadable sectors become zeros).
+fn image_disk() {
+    let Some(d) = select_source_disk() else { return };
+    let Some(mut src) = open_source(&d) else { return };
+    let Some(p) = prompt("Image file to create, on a DIFFERENT drive (e.g. D:\\card.img)") else { return };
+    let p = std::path::PathBuf::from(p.trim().trim_matches('"'));
+    if p.as_os_str().is_empty() { return; }
+    if let Err(e) = p.parent().map(|x| check_dest(x, Some(d.num), None)).unwrap_or(Err("Bad path.".into())) { bad(&e); return; }
+    if p.exists() && !no_default(&format!("{} exists. Overwrite? [y/N]", p.display())) { return; }
+    let mut f = match std::fs::File::create(&p) { Ok(f) => f, Err(e) => { bad(&format!("{}", e)); return; } };
+    info(&format!("Copying {} - the source is only read. Esc stops.", fmt_bytes(d.size)));
+    while user_abort() {}
+    let mut buf = vec![0u8; CHUNK];
+    let mut pr = Progress::new("Imaging");
+    let mut off = 0u64;
+    while off < d.size {
+        let n = (d.size - off).min(CHUNK as u64) as usize;
+        src.read_chunk(off, &mut buf[..n]);
+        if let Err(e) = f.write_all(&buf[..n]) { bad(&format!("Write failed: {}", e)); return; }
+        off += n as u64;
+        pr.show(off, d.size, src.bad_sectors, false);
+        if user_abort() { warn("Stopped: the image is incomplete."); return; }
+    }
+    pr.done(off, d.size, src.bad_sectors);
+    if src.bad_sectors > 0 {
+        warn(&format!("{} unreadable sectors were written as zeros.", group(src.bad_sectors)));
+    }
+    good(&format!("Image written: {}. Use option 6 to recover from it.", p.display()));
+}
+
+fn recovery_menu() {
+    loop {
+        println!();
+        head("Recover deleted / lost files. The source disk is only read, never written.");
+        info("1  Built-in undelete: FAT12/16/32, exFAT, NTFS; keeps names and folders;");
+        info("   deep scan finds files after a quick format and lost partitions");
+        info("2  Windows File Recovery (winfr, Microsoft Store)");
+        info("3  PhotoRec: signature carving, works on formatted or corrupted media (no names)");
+        info("4  TestDisk: find lost partitions, browse deleted files");
+        info("5  Image a failing disk to a file first");
+        info("6  Built-in undelete from an image file");
+        info("B  Back");
+        let Some(c) = prompt("Choice") else { return };
+        while user_abort() {}
+        match c.to_ascii_uppercase().as_str() {
+            "1" => builtin_undelete(),
+            "2" => run_winfr(),
+            "3" => run_photorec(),
+            "4" => run_testdisk(),
+            "5" => image_disk(),
+            "6" => undelete_image_prompt(),
+            "B" | "Q" | "" => return,
+            _ => {}
+        }
+    }
+}
+
 // ===================================================================== elevation and main
 fn is_elevated() -> bool {
     unsafe {
@@ -1357,7 +1627,15 @@ fn main() {
         println!("  drivedoctor          interactive menu (asks for administrator rights)");
         println!("  drivedoctor --list   print removable drives and exit");
         println!("  --allow-large-fixed  also accept fixed-media disks over 256 GiB (external HDD/SSD). Dangerous.");
+        println!("  drivedoctor --undelete-image <file>   recover deleted files from a raw disk/partition image");
         return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--undelete-image") {
+        match args.get(i + 1) {
+            Some(img) => undelete_image(img),
+            None => bad("--undelete-image needs a file name."),
+        }
+        pause_exit(0);
     }
     if args.iter().any(|a| a == "--allow-large-fixed") {
         unsafe { ALLOW_LARGE_FIXED = true; }
@@ -1389,6 +1667,7 @@ fn main() {
         warn("6  Quick fake-capacity probe (~1 min)        ERASES");
         warn("7  Full write + verify test (slow)           ERASES");
         warn("8  Wipe, repartition and format              ERASES");
+        good("9  Recover deleted / lost files (any disk)  read-only");
         info("Q  Quit");
         let Some(c) = prompt("Choice") else { break };
         // drain any keypresses typed before a test starts so a stray Esc does not abort it
@@ -1402,6 +1681,7 @@ fn main() {
             "6" => probe(),
             "7" => full_test(),
             "8" => reformat(None, 0),
+            "9" => recovery_menu(),
             "Q" => break,
             _ => {}
         }
