@@ -37,6 +37,11 @@ use std::time::Instant;
 mod recover;
 mod tui;
 mod diag;
+mod devinfo;
+#[cfg(not(windows))]
+mod sim;
+#[cfg(not(windows))]
+use sim::*;
 
 // ===================================================================== Win32 FFI
 type HANDLE = *mut c_void;
@@ -234,6 +239,53 @@ const LARGE_DISK_WARN: u64 = 512 * GIB;
 /// external HDDs/SSDs and refused unless started with --allow-large-fixed.
 const FIXED_MEDIA_LIMIT: u64 = 256 * GIB;
 static mut ALLOW_LARGE_FIXED: bool = false;
+/// Disks the user unlocked in this session with "OVERRIDE <n>": (number, serial, size).
+static OVERRIDES: std::sync::Mutex<Vec<(u32, String, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn overridden(d: &DiskInfo) -> bool {
+    OVERRIDES.lock().map(|v| v.iter().any(|(n, s, z)| *n == d.num && *s == d.serial && *z == d.size)).unwrap_or(false)
+}
+
+/// The 256 GiB fixed-media refusal can be lifted for one disk, after a full data-loss warning.
+/// The Windows disk, page files, Windows installs and the running exe are never overridable.
+fn overridable(n: u32) -> bool {
+    match get_disk(n) {
+        Some(d) => d.size > 0 && allowed_bus(d.bus) && !d.is_removable() && d.size > FIXED_MEDIA_LIMIT && not_system_disk(d).is_ok(),
+        None => false,
+    }
+}
+
+fn offer_override(n: u32) -> bool {
+    let Some(d) = get_disk(n) else { return false };
+    println!();
+    bad("################################################################################");
+    bad("##   OVERRIDE: THIS LOOKS LIKE A HARD DRIVE / SSD, NOT A CARD OR THUMB DRIVE   ##");
+    bad("################################################################################");
+    bad(&format!("Disk {}: {}  [{}]  {}  serial {}", d.num, d.name(), bus_name(d.bus), fmt_bytes(d.size), if d.serial.is_empty() { "-" } else { &d.serial }));
+    bad("It reports FIXED media and is larger than 256 GiB: external HDDs and SSDs look exactly like this,");
+    bad("and they usually hold backups and projects.");
+    let mut total_used = 0u64;
+    if d.letters.is_empty() { bad("No mounted volumes (data may still be on it: browse it with B first)."); }
+    for (l, _) in &d.letters {
+        match volume_info(*l) {
+            Some(v) if !v.fs.is_empty() => {
+                let used = v.total.saturating_sub(v.free);
+                total_used += used;
+                bad(&format!("  {}:  {}  '{}'  {} OF DATA ({} total)", l, v.fs, v.label, fmt_bytes(used), fmt_bytes(v.total)));
+            }
+            _ => bad(&format!("  {}:  RAW / unreadable (may still hold data)", l)),
+        }
+    }
+    if total_used > 0 { bad(&format!("ALL {} WILL BE PERMANENTLY DELETED by option 8 and the write tests 6/7.", fmt_bytes(total_used))); }
+    bad("Erase tests overwrite every sector: nothing is recoverable afterwards, not even with the deep scan.");
+    warn("The override lasts until DriveDoctor closes and only for this disk. You still type ERASE <n> later.");
+    let expect = format!("OVERRIDE {}", n);
+    let a = prompt(&format!("Type '{}' to unlock disk {} (anything else cancels)", expect, n)).unwrap_or_default();
+    if a.trim() != expect { warn("Not unlocked."); return false; }
+    if let Ok(mut v) = OVERRIDES.lock() { v.push((d.num, d.serial.clone(), d.size)); }
+    bad(&format!("Disk {} UNLOCKED for this session.", n));
+    true
+}
 
 // ===================================================================== handles and buffers
 struct Handle(HANDLE);
@@ -331,6 +383,8 @@ struct DiskInfo {
     style: Option<u32>, // 0 MBR, 1 GPT, 2 RAW
     parts: Vec<Part>,
     read_only: bool,
+    /// The device itself refuses writes (IOCTL_DISK_IS_WRITABLE): lock switch or locked controller.
+    media_wp: bool,
     offline: bool,
     letters: Vec<(char, u32)>, // drive letter, partition number
 }
@@ -349,7 +403,7 @@ impl DiskInfo {
     }
     fn is_removable(&self) -> bool { self.removable_media || self.media_type == 11 }
     fn blocked_as_fixed(&self) -> bool {
-        !self.is_removable() && self.size > FIXED_MEDIA_LIMIT && !unsafe { ALLOW_LARGE_FIXED }
+        !self.is_removable() && self.size > FIXED_MEDIA_LIMIT && !unsafe { ALLOW_LARGE_FIXED } && !overridden(self)
     }
     fn sector_size(&self) -> u64 {
         let s = self.sector as u64;
@@ -405,7 +459,7 @@ fn query_disk(n: u32, letters: &[(char, u32, u32)]) -> Option<DiskInfo> {
     let mut d = DiskInfo {
         num: n, vendor: String::new(), product: String::new(), revision: String::new(), serial: String::new(),
         bus: 0, removable_media: false, media_type: 0, size: 0, sector: 512, style: None, parts: Vec::new(),
-        read_only: false, offline: false, letters: Vec::new(),
+        read_only: false, media_wp: false, offline: false, letters: Vec::new(),
     };
     if ioctl(&h, IOCTL_STORAGE_QUERY_PROPERTY, &q, &mut desc).is_ok() {
         d.removable_media = desc[10] != 0;
@@ -449,7 +503,8 @@ fn query_disk(n: u32, letters: &[(char, u32, u32)]) -> Option<DiskInfo> {
     }
     if d.size > 0 {
         if let Err(e) = ioctl(&h, IOCTL_DISK_IS_WRITABLE, &[], &mut []) {
-            if e == ERROR_WRITE_PROTECT { d.read_only = true; }
+            // with the software attribute set, IS_WRITABLE also fails: only blame the media when it is clear
+            if e == ERROR_WRITE_PROTECT { d.media_wp = !d.read_only; d.read_only = true; }
         }
     }
     d.letters = letters.iter().filter(|(_, dn, _)| *dn == n).map(|(l, _, p)| (*l, *p)).collect();
@@ -485,12 +540,28 @@ fn assert_safe(n: u32) -> Result<DiskInfo, String> {
     let d = get_disk(n).ok_or(format!("Disk {} not found.", n))?;
     if d.blocked_as_fixed() {
         return Err(format!(
-            "Disk {} ({}, {}) reports fixed media and is larger than 256 GiB: this looks like an external HDD/SSD, not a card or thumb drive. Refusing. (Start with --allow-large-fixed to override.)",
+            "Disk {} ({}, {}) reports fixed media and is larger than 256 GiB: this looks like an external HDD/SSD, not a card or thumb drive. Refusing (it can be unlocked with OVERRIDE after a data-loss warning).",
             n, d.name(), fmt_bytes(d.size)));
     }
     if !allowed_bus(d.bus) {
-        return Err(format!("Disk {} has bus type {}, not USB/SD/MMC. Refusing.", n, bus_name(d.bus)));
+        return Err(format!("Disk {} has bus type {}, not USB/SD/MMC. Refusing. (Hard disks: use 'Wipe a hard disk', H.)", n, bus_name(d.bus)));
     }
+    not_system_disk(d)
+}
+
+/// For the hard-disk wipe: any bus and size, but never the Windows disk, a page file, a Windows
+/// installation, the disk DriveDoctor runs from, a Storage Spaces member or a virtual disk.
+fn assert_wipeable(n: u32) -> Result<DiskInfo, String> {
+    let d = get_disk(n).ok_or(format!("Disk {} not found.", n))?;
+    if d.size == 0 { return Err(format!("Disk {} has no media.", n)); }
+    if matches!(d.bus, 0xE | 0xF | 0x10) {
+        return Err(format!("Disk {} is a {} disk. Refusing (manage it with the tool that created it).", n, bus_name(d.bus)));
+    }
+    not_system_disk(d)
+}
+
+fn not_system_disk(d: DiskInfo) -> Result<DiskInfo, String> {
+    let n = d.num;
     let sys = system_letter();
     if d.letters.iter().any(|(l, _)| *l == sys) {
         return Err(format!("Disk {} holds the Windows drive ({}:). Refusing.", n, sys));
@@ -542,7 +613,7 @@ fn show_disks() -> Vec<DiskInfo> {
         println!("  {:>4}  {:<30} {:<4} {:>10}  {:<5} {:<9} {:<8} {}",
             d.num, name, bus_name(d.bus), size, d.style_str(), d.read_only, d.offline, d.letters_str());
         if d.blocked_as_fixed() {
-            warn(&format!("      ^ disk {} reports fixed media and is over 256 GiB (external HDD/SSD?): DriveDoctor will refuse it.", d.num));
+            warn(&format!("      ^ disk {} reports fixed media and is over 256 GiB (external HDD/SSD?): refused unless you unlock it with OVERRIDE.", d.num));
         } else if !d.is_removable() {
             info(&format!("      ^ disk {} reports fixed media (normal for some USB sticks; external drives also look like this).", d.num));
         }
@@ -562,7 +633,7 @@ fn take_preselected_disk() -> Option<u32> { unsafe { let v = PRESELECT_DISK; PRE
 
 fn select_disk() -> Option<DiskInfo> {
     if let Some(n) = take_preselected_disk() {
-        return match assert_safe(n) {
+        return match safe_or_override(n) {
             Ok(d) => { info(&format!("Disk {}: {}  [{}]  {}  {}", d.num, d.name(), bus_name(d.bus), fmt_bytes(d.size), d.letters_str())); Some(d) }
             Err(e) => { bad(&e); None }
         };
@@ -570,9 +641,10 @@ fn select_disk() -> Option<DiskInfo> {
     if tui::available() {
         let disks = candidate_disks();
         if disks.is_empty() { show_disks(); return None; }
-        let checks: Vec<(u32, Result<(), String>)> = disks.iter().map(|d| (d.num, if d.size == 0 { Err(format!("Disk {} has no media.", d.num)) } else { assert_safe(d.num).map(|_| ()) })).collect();
+        // overridable disks stay pickable: choosing one opens the override warning
+        let checks: Vec<(u32, Result<(), String>)> = disks.iter().map(|d| (d.num, if d.size == 0 { Err(format!("Disk {} has no media.", d.num)) } else if overridable(d.num) { Ok(()) } else { assert_safe(d.num).map(|_| ()) })).collect();
         let i = tui::pick_disk("Choose a removable disk (USB / SD / MMC)", &disks, &|d| checks.iter().find(|c| c.0 == d.num).map(|c| c.1.clone()).unwrap_or(Ok(())))?;
-        let d = assert_safe(disks[i].num).ok()?;
+        let d = match safe_or_override(disks[i].num) { Ok(d) => d, Err(e) => { bad(&e); return None; } };
         info(&format!("Disk {}: {}  [{}]  {}  {}", d.num, d.name(), bus_name(d.bus), fmt_bytes(d.size), d.letters_str()));
         return Some(d);
     }
@@ -582,10 +654,21 @@ fn select_disk() -> Option<DiskInfo> {
     if ans.is_empty() { return None; }
     let n: u32 = match ans.parse() { Ok(n) => n, Err(_) => { warn("Not a number."); return None; } };
     if !disks.iter().any(|d| d.num == n) { bad(&format!("Disk {} is not in the removable list. Refusing.", n)); return None; }
-    match assert_safe(n) {
+    match safe_or_override(n) {
         Ok(d) if d.size == 0 => { warn(&format!("Disk {} has no media.", n)); None }
         Ok(d) => Some(d),
         Err(e) => { bad(&e); None }
+    }
+}
+
+/// assert_safe, but a refused large fixed disk gets the override warning instead of a flat no.
+fn safe_or_override(n: u32) -> Result<DiskInfo, String> {
+    match assert_safe(n) {
+        Err(e) if overridable(n) => {
+            bad(&e);
+            if offer_override(n) { assert_safe(n) } else { Err("Cancelled.".into()) }
+        }
+        r => r,
     }
 }
 
@@ -603,6 +686,9 @@ fn confirm_destructive(d: &DiskInfo, action: &str) -> bool {
     if d.size > LARGE_DISK_WARN {
         warn("This disk reports more than 512 GB. That is unusual for an SD card or thumb drive: it may be an");
         warn("external SSD/HDD, or a fake-capacity card (those often claim 1-2 TB). Double-check before continuing.");
+    }
+    if overridden(d) {
+        bad("REMINDER: this disk was unlocked with OVERRIDE. It is not a card or thumb drive.");
     }
     let expect = format!("ERASE {}", d.num);
     let ans = prompt(&format!("Type '{}' to continue", expect)).unwrap_or_default();
@@ -825,11 +911,21 @@ fn read_scan(n: u32, size: u64, sector: u64) -> Result<TestResult, String> {
                     r.abort(format!("Reads keep failing from about byte {}; stopping.", off));
                     break;
                 }
-                // isolate bad sectors; give up on the chunk after 64 failures in a row
+                // isolate bad sectors one by one; inside a long bad run, probe 64 sectors ahead
+                // and only go back to single sectors once a probe reads (bounded time, exact edges)
                 let mut consec_sec = 0;
                 let mut s = off;
-                while s < off + len as u64 {
-                    if consec_sec >= 64 || read_at(&h, s, &buf, sector as usize).is_err() {
+                let end = off + len as u64;
+                while s < end {
+                    if consec_sec >= 64 {
+                        let step = (64 * sector).min(end - s);
+                        if read_at(&h, s + step - sector, &buf, sector as usize).is_err() {
+                            r.bad_sectors += step / sector; r.mark_bad(s); s += step;
+                            continue;
+                        }
+                        consec_sec = 0;
+                    }
+                    if read_at(&h, s, &buf, sector as usize).is_err() {
                         r.bad_sectors += 1; r.mark_bad(s); consec_sec += 1;
                     } else { consec_sec = 0; r.good_sectors += 1; }
                     s += sector;
@@ -1044,6 +1140,105 @@ fn choose_fs(bytes: u64) -> &'static str {
     fs
 }
 
+/// diskpart: clean (or clean all = zero every sector), new MBR/GPT table, one aligned partition,
+/// format, assign a letter. Callers have already run their safety check and confirmation.
+fn partition_and_format(d: &DiskInfo, gpt: bool, fs: &str, label: &str, zero: bool, max_bytes: u64) -> bool {
+    let mut create = "create partition primary align=4096".to_string();
+    if max_bytes > 0 {
+        let mb = max_bytes / MIB;
+        create = format!("create partition primary size={} align=4096", mb);
+        warn(&format!("Partition limited to {} MiB (verified-good region).", group(mb)));
+    }
+    if zero {
+        let hours = d.size as f64 / 150e6 / 3600.0;
+        warn(&format!("Writing zeros to all {} first (diskpart clean all). At ~150 MB/s that is about {:.1} h; the window shows no progress until it finishes.", fmt_bytes(d.size), hours));
+    }
+    info(&format!("Partitioning ({}) and formatting as {}...", if gpt { "GPT" } else { "MBR" }, fs));
+    let code = diskpart(&[
+        format!("select disk {}", d.num),
+        "attributes disk clear readonly noerr".into(),
+        "online disk noerr".into(),
+        if zero { "clean all".into() } else { "clean".into() },
+        if gpt { "convert gpt".into() } else { "convert mbr".into() },
+        create,
+        format!("format fs={} label=\"{}\" quick", fs.to_lowercase(), label),
+        "assign".into(),
+    ]);
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    if code != 0 {
+        bad(&format!("diskpart failed (exit code {}). See the output above.", code));
+        warn("Write protected -> lock switch / option 3. \"I/O device error\" or timeouts -> failing media or controller (hardware).");
+        return false;
+    }
+    good("Format complete.");
+    if let Some(d2) = get_disk(d.num) {
+        for (l, _) in &d2.letters {
+            if let Some(v) = volume_info(*l) {
+                info(&format!("{}:  {}  label '{}'  free {}", l, v.fs, v.label, fmt_bytes(v.free)));
+            }
+        }
+    }
+    true
+}
+
+fn ask_label(default: &str) -> String {
+    let raw = prompt(&format!("Volume label (max 11 chars, blank = {})", default)).unwrap_or_default();
+    let mut label: String = raw.chars().filter(|c| c.is_ascii_alphanumeric() || " _-".contains(*c)).collect();
+    label = label.trim().chars().take(11).collect::<String>().trim().to_string();
+    if label.is_empty() { default.to_string() } else { label }
+}
+
+/// Menu action: wipe any non-Windows disk (internal or external HDD/SSD) and leave it formatted.
+fn wipe_any_disk() { let _ = wipe_any_disk_inner(); }
+
+fn wipe_any_disk_inner() -> Option<()> {
+    let sys = system_letter();
+    let disks: Vec<DiskInfo> = all_disks().into_iter().filter(|d| d.size > 0).collect();
+    let ok: Vec<(u32, Result<(), String>)> = disks.iter().map(|d| (d.num, assert_wipeable(d.num).map(|_| ()))).collect();
+    let pick = if tui::available() {
+        tui::pick_disk("Wipe a disk: any disk except the Windows disk", &disks, &|d| ok.iter().find(|c| c.0 == d.num).map(|c| c.1.clone()).unwrap_or(Ok(())))?
+    } else {
+        println!();
+        println!("  {:>4}  {:<30} {:<5} {:>10}  {:<5} {}", "Disk", "Name", "Bus", "Size", "Style", "Letters");
+        for (d, c) in disks.iter().zip(&ok) {
+            let tag = if d.letters.iter().any(|(l, _)| *l == sys) { "  (Windows disk)".to_string() } else if let Err(e) = &c.1 { format!("  refused: {}", e) } else { String::new() };
+            println!("  {:>4}  {:<30} {:<5} {:>10}  {:<5} {}{}", d.num, d.name(), bus_name(d.bus), fmt_bytes(d.size), d.style_str(), d.letters_str(), paint("90", &tag));
+        }
+        println!();
+        let n: u32 = prompt("Disk number to wipe (blank = cancel)")?.trim().parse().ok()?;
+        disks.iter().position(|d| d.num == n)?
+    };
+    let d = match assert_wipeable(disks[pick].num) { Ok(d) => d, Err(e) => { bad(&e); return None; } };
+    let internal = !matches!(d.bus, BUS_USB | BUS_SD | BUS_MMC | 4);
+    println!();
+    info("1) Quick wipe  - delete all partitions, new partition table, quick format (seconds). Data is recoverable");
+    info("                 with the deep scan until overwritten.");
+    info("2) Zero wipe   - also writes zeros over every sector first (diskpart clean all). Hours per TB. Data is gone.");
+    info("3) Open the Windows Format window for one volume instead (keeps the partition layout).");
+    let mode = prompt("Mode [1]").unwrap_or_default();
+    if mode.trim() == "3" { if let Err(e) = tui::open_gui(tui::Gui::Format, d.letters.first().map(|x| x.0)) { bad(&e); } return None; }
+    let zero = mode.trim() == "2";
+    if internal {
+        bad(&format!("Disk {} is an INTERNAL {} disk, not a USB drive.", d.num, bus_name(d.bus)));
+        if !no_default("Wipe an internal disk? (y/N)") { warn("Cancelled."); return None; }
+    }
+    if !confirm_destructive(&d, if zero { "Zero wipe + repartition + format" } else { "Wipe + repartition + format" }) { return None; }
+    let d = match assert_wipeable(d.num) { Ok(x) => x, Err(e) => { bad(&e); return None; } };
+    let two_tib = 2 * 1024 * GIB;
+    let gpt = if d.size > two_tib {
+        info("Over 2 TiB: using GPT (MBR cannot address more than 2 TiB).");
+        true
+    } else {
+        info("Partition table: 1) MBR - works everywhere, incl. TVs, cameras, old PCs   2) GPT - modern PCs, Windows default");
+        prompt("Table [1]").map(|a| a.trim() == "2").unwrap_or(false)
+    };
+    info("File system: 1) NTFS - Windows   2) exFAT - Windows + macOS + TVs/consoles   3) FAT32 (32 GB max)");
+    let fs = match prompt("File system [1]").unwrap_or_default().trim() { "2" => "exFAT", "3" if d.size <= 32 * GIB => "FAT32", "3" => { warn("Windows will not format FAT32 over 32 GB; using exFAT."); "exFAT" } _ => "NTFS" };
+    let label = ask_label("DATA");
+    partition_and_format(&d, gpt, fs, &label, zero, 0);
+    Some(())
+}
+
 fn reformat(disk: Option<DiskInfo>, max_bytes: u64) {
     let d = match disk {
         Some(d) => d,
@@ -1056,42 +1251,10 @@ fn reformat(disk: Option<DiskInfo>, max_bytes: u64) {
     let d = match assert_safe(d.num) { Ok(x) => x, Err(e) => { bad(&e); return; } };
     let part_bytes = if max_bytes > 0 { max_bytes.min(d.size) } else { d.size };
     let fs = choose_fs(part_bytes);
-    let raw = prompt("Volume label (max 11 chars, blank = USBDRIVE)").unwrap_or_default();
-    let mut label: String = raw.chars().filter(|c| c.is_ascii_alphanumeric() || " _-".contains(*c)).collect();
-    label = label.trim().chars().take(11).collect::<String>().trim().to_string();
-    if label.is_empty() { label = "USBDRIVE".into(); }
-
-    let mut create = "create partition primary align=4096".to_string();
-    if max_bytes > 0 {
-        let mb = max_bytes / MIB;
-        create = format!("create partition primary size={} align=4096", mb);
-        warn(&format!("Partition limited to {} MiB (verified-good region).", group(mb)));
-    }
-    info(&format!("Partitioning and formatting as {}...", fs));
-    let code = diskpart(&[
-        format!("select disk {}", d.num),
-        "attributes disk clear readonly noerr".into(),
-        "online disk noerr".into(),
-        "clean".into(),
-        "convert mbr".into(),
-        create,
-        format!("format fs={} label=\"{}\" quick", fs.to_lowercase(), label),
-        "assign".into(),
-    ]);
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    if code != 0 {
-        bad(&format!("diskpart failed (exit code {}). See the output above.", code));
-        warn("Write protected -> lock switch / option 3. \"I/O device error\" or timeouts -> failing flash or controller.");
-        return;
-    }
-    good("Format complete.");
-    if let Some(d2) = get_disk(d.num) {
-        for (l, _) in &d2.letters {
-            if let Some(v) = volume_info(*l) {
-                info(&format!("{}:  {}  label '{}'  free {}", l, v.fs, v.label, fmt_bytes(v.free)));
-            }
-        }
-    }
+    let label = ask_label("USBDRIVE");
+    // MBR for cards and sticks (cameras need it); GPT only where MBR cannot address the disk
+    let gpt = part_bytes > 2 * 1024 * GIB;
+    partition_and_format(&d, gpt, fs, &label, false, max_bytes);
 }
 
 fn recent_disk_events(n: u32) -> Option<Vec<(u32, usize)>> {
@@ -1115,20 +1278,28 @@ fn recent_disk_events(n: u32) -> Option<Vec<(u32, usize)>> {
     Some(counts)
 }
 
+/// Any disk (internal ones too, and ones with no media): identity, IDs, SMART, layout, events.
 fn details() {
-    let Some(d) = select_disk() else { return };
+    let Some(d) = select_any_disk(true) else { return };
     println!();
-    info(&format!("Disk number          : {}", d.num));
-    info(&format!("Vendor / product     : {} / {}", d.vendor, d.product));
-    info(&format!("Firmware revision    : {}", d.revision));
-    info(&format!("Serial number        : {}", d.serial));
-    info(&format!("Bus                  : {}", bus_name(d.bus)));
-    info(&format!("Media                : {}", match d.media_type { 11 => "removable", 12 => "fixed", _ => "unknown" }));
-    info(&format!("Size                 : {}  ({} bytes)", fmt_bytes(d.size), group(d.size)));
-    info(&format!("Sector size          : {}", d.sector));
-    info(&format!("Partition style      : {}", d.style_str()));
-    info(&format!("Read-only            : {}", d.read_only));
-    info(&format!("Offline              : {}", d.offline));
+    let row = |k: &str, v: &str| info(&format!("{:<24}: {}", k, v));
+    row("Disk number", &d.num.to_string());
+    row("Vendor / product", &format!("{} / {}", d.vendor, d.product));
+    row("Firmware revision", &d.revision);
+    row("Serial number", if d.serial.is_empty() { "(not reported)" } else { &d.serial });
+    row("Bus", bus_name(d.bus));
+    row("Media", match d.media_type { 11 => "removable", 12 => "fixed", _ => "unknown" });
+    row("Size", &if d.size > 0 { format!("{}  ({} bytes, {} sectors)", fmt_bytes(d.size), group(d.size), group(d.size / d.sector_size())) } else { "NO MEDIA (0 bytes)".into() });
+    row("Sector size", &d.sector.to_string());
+    row("Partition style", d.style_str());
+    row("Read-only", &format!("{}{}", d.read_only, if d.media_wp { "  (the device itself refuses writes: lock switch or locked controller)" } else { "" }));
+    row("Offline", &d.offline.to_string());
+    for (k, v) in devinfo::id_lines(&devinfo::query(d.num)) { row(&k, &v); }
+    if d.size == 0 {
+        warn("No media: a card reader with no card detected, or a stick whose controller cannot reach its flash.");
+        warn("Run 'Drive not showing up?' (N) or Diagnose (G) for what to do next.");
+        return;
+    }
 
     if d.parts.is_empty() {
         warn("No partitions: the disk is blank/RAW or its partition table is unreadable. Option 8 rebuilds it.");
@@ -1160,7 +1331,6 @@ fn details() {
             warn(&format!("Partitions cover only {} of {}. Option 8 reclaims the rest.", fmt_bytes(used), fmt_bytes(d.size)));
         }
     }
-    info("SMART/reliability counters: not read (SD cards and nearly all USB sticks do not expose them).");
 
     if reg_write_protect() == Some(1) {
         bad("Registry policy StorageDevicePolicies\\WriteProtect = 1: Windows blocks writes to ALL USB storage. Option 3 can clear it.");
@@ -1364,14 +1534,19 @@ fn full_test() {
 const PHOTOREC_URL: &str = "https://www.cgsecurity.org/wiki/TestDisk_Download";
 
 /// Any disk, internal ones included: recovery only reads the source.
-fn select_source_disk() -> Option<DiskInfo> {
+fn select_source_disk() -> Option<DiskInfo> { select_any_disk(false) }
+
+/// Any disk. `allow_empty` also offers disks that report no media / 0 bytes (a dead stick or an
+/// empty card reader), for the read-only diagnosis and details screens.
+fn select_any_disk(allow_empty: bool) -> Option<DiskInfo> {
     if let Some(n) = take_preselected_disk() {
         if let Some(d) = get_disk(n) { info(&format!("Disk {}: {}  [{}]  {}  {}", d.num, d.name(), bus_name(d.bus), fmt_bytes(d.size), d.letters_str())); return Some(d); }
     }
     let disks = all_disks();
     let sys = system_letter();
     if tui::available() {
-        let i = tui::pick_disk("Choose a disk (any disk, read-only use)", &disks, &|d| if d.size == 0 { Err(format!("Disk {} has no media.", d.num)) } else { Ok(()) })?;
+        if disks.is_empty() { warn("Windows lists no disks at all."); return None; }
+        let i = tui::pick_disk("Choose a disk (any disk, read-only use)", &disks, &|d| if d.size == 0 && !allow_empty { Err(format!("Disk {} has no media.", d.num)) } else { Ok(()) })?;
         let d = disks[i].clone();
         info(&format!("Disk {}: {}  [{}]  {}  {}", d.num, d.name(), bus_name(d.bus), fmt_bytes(d.size), d.letters_str()));
         if d.letters.iter().any(|(l, _)| *l == sys) {
@@ -1394,7 +1569,7 @@ fn select_source_disk() -> Option<DiskInfo> {
     if ans.is_empty() { return None; }
     let n: u32 = match ans.parse() { Ok(n) => n, Err(_) => { warn("Not a number."); return None; } };
     match disks.into_iter().find(|d| d.num == n) {
-        Some(d) if d.size == 0 => { warn(&format!("Disk {} has no media.", n)); None }
+        Some(d) if d.size == 0 && !allow_empty => { warn(&format!("Disk {} has no media.", n)); None }
         Some(d) => {
             if d.letters.iter().any(|(l, _)| *l == sys) {
                 warn("This is the Windows disk: Windows keeps writing to it, so deleted data gets overwritten quickly.");
@@ -1416,7 +1591,7 @@ fn path_letter(p: &std::path::Path) -> Option<char> {
 
 /// Refuses an output folder that lives on the source disk (or is the source image).
 fn check_dest(dest: &std::path::Path, src_disk: Option<u32>, src_image: Option<&str>) -> Result<(), String> {
-    let abs = if dest.is_absolute() { dest.to_path_buf() } else { std::env::current_dir().map(|c| c.join(dest)).unwrap_or(dest.to_path_buf()) };
+    let abs = if dest.is_absolute() || path_letter(dest).is_some() { dest.to_path_buf() } else { std::env::current_dir().map(|c| c.join(dest)).unwrap_or(dest.to_path_buf()) };
     if let Some(img) = src_image {
         if let (Ok(a), Ok(b)) = (std::fs::canonicalize(img), std::fs::canonicalize(&abs)) {
             if b.starts_with(&a) { return Err("The output folder cannot be the source image.".into()); }
@@ -1452,6 +1627,32 @@ fn builtin_undelete() {
     let Some(mut src) = open_source(&d) else { return };
     let n = d.num;
     recover::session(&mut src, &|p| check_dest(p, Some(n), None));
+}
+
+/// Menu action: see what is on a drive. Mounted volumes can open in Explorer; the raw listing
+/// works on any disk, including RAW volumes, missing letters and unmountable file systems.
+fn browse_disk() {
+    let Some(d) = select_source_disk() else { return };
+    let mut readable = Vec::new();
+    for (l, _) in &d.letters {
+        match volume_info(*l) {
+            Some(v) if !v.fs.is_empty() => { info(&format!("{}:  {}  '{}'  {} used of {}", l, v.fs, v.label, fmt_bytes(v.total.saturating_sub(v.free)), fmt_bytes(v.total))); readable.push(*l); }
+            _ => warn(&format!("{}:  RAW: Windows cannot read this file system (the raw listing below still can).", l)),
+        }
+    }
+    if d.letters.is_empty() { warn("No drive letter: Windows has not mounted anything on this disk. Using the raw listing."); }
+    if let Some(&l) = readable.first() {
+        info("E = open in Explorer   R = raw listing (also shows deleted files; works when Windows cannot read it)");
+        let a = prompt("E / R [R]").unwrap_or_default();
+        if a.trim().eq_ignore_ascii_case("e") {
+            show_cmd(&format!("explorer.exe {}:\\", l));
+            let _ = Command::new("explorer.exe").arg(format!("{}:\\", l)).spawn();
+            return;
+        }
+    }
+    let Some(mut src) = open_source(&d) else { return };
+    let n = d.num;
+    recover::browse(&mut src, &|p| check_dest(p, Some(n), None));
 }
 
 fn undelete_image(img: &str) {
@@ -1884,10 +2085,14 @@ fn main_sections() -> Vec<tui::Section> {
         Section { title: "Drives", items: vec![
             item("G", "Diagnose a drive", Risk::Read, "state, write protection, partitions, file systems, dirty bit, health counters, event log, read sample",
                 "Runs every read-only check on one disk, shows the raw results with OK / WARN / FAIL per check, then lists fixes for what it found. Tick the fixes you want and DriveDoctor runs them on that disk (anything that changes or erases data still asks first).", None, Act::Run(diag::diagnose)),
+            item("N", "Drive not showing up?", Risk::Read, "disk list, Get-PnpDevice (status not OK), Device Manager problem codes",
+                "For a stick or card that Windows does not list, lists as 'No Media', or as an Unknown USB Device. Says whether it is hardware (device, controller, flash, cable, port) or software (driver, setting), and what to try next.", Some(Gui::DeviceMgr), Act::Run(devinfo::device_check)),
+            item("I", "Drive info (IDs, serial, VID/PID, SMART)", Risk::Read, "IOCTL_STORAGE_QUERY_PROPERTY, Win32_DiskDrive, PnP parent chain, Get-StorageReliabilityCounter, MSStorageDriver_FailurePredictStatus",
+                "Any disk, internal ones included: vendor, model, firmware, serial, bus, PnP and USB instance IDs, USB VID:PID and controller maker, SD card CID fields (native SD readers), media type, health, SMART counters and failure prediction, partitions and recent disk errors.", Some(Gui::EventLog), Act::Run(details)),
+            item("B", "Browse files on a drive", Risk::Read, "Explorer, or a raw FAT/exFAT/NTFS listing straight from the sectors",
+                "See what is on any disk. Opens Explorer when Windows can read it; otherwise lists files from the raw sectors (RAW volumes, no drive letter, damaged table) and lets you copy any of them to another drive. Deleted files are shown too, marked [del].", None, Act::Run(browse_disk)),
             item("1", "List removable drives", Risk::Read, "IOCTL_STORAGE_QUERY_PROPERTY, IOCTL_DISK_GET_DRIVE_LAYOUT_EX",
                 "USB, SD and MMC disks with size, partition style, read-only/offline state and drive letters.", Some(Gui::DisksSettings), Act::Run(|| { show_disks(); })),
-            item("2", "Details and health report", Risk::Read, "IOCTLs, registry StorageDevicePolicies, wevtutil (disk errors, 7 days)",
-                "Disk, partition and volume info, 4 MiB alignment, unallocated space, the registry write-protect policy and recent disk driver errors (bad blocks, retries, surprise removal).", Some(Gui::EventLog), Act::Run(details)),
             item("5", "Read surface scan", Risk::Read, "raw read of \\\\.\\PhysicalDriveN, 4 MiB chunks, per-sector retry",
                 "Reads every sector and counts unreadable ones. Nothing is written. Esc stops.", None, Act::Run(surface_scan)),
         ]},
@@ -1906,6 +2111,8 @@ fn main_sections() -> Vec<tui::Section> {
         Section { title: "Format and partition", items: vec![
             item("8", "Wipe, repartition and format", Risk::Erase, "diskpart clean; create partition primary align=4096; format quick",
                 "Removes every partition (hidden/OEM ones too), creates one 4 MiB-aligned MBR partition and formats it FAT32 / exFAT / NTFS.", Some(Gui::DiskMgmt), Act::Run(|| reformat(None, 0))),
+            item("H", "Wipe a hard disk / SSD (internal or external)", Risk::Erase, "diskpart clean | clean all (zero every sector); convert mbr|gpt; create partition; format",
+                "Any disk except the one Windows runs from (also refused: page file, Windows installs, the disk DriveDoctor runs from, Storage Spaces). Quick wipe or zero wipe, MBR or GPT (GPT forced over 2 TiB), NTFS or exFAT. Internal disks need an extra yes.", Some(Gui::DiskMgmt), Act::Run(wipe_any_disk)),
             item("P", "Partitions: Disk Management", Risk::Window, "diskmgmt.msc",
                 "Windows' own partition editor: create, delete, shrink, extend, format, change letters, bring disks online.", None, Act::Gui(Gui::DiskMgmt)),
             item("F", "Format a drive (Windows Format dialog)", Risk::Window, "SHFormatDrive",
@@ -2056,13 +2263,17 @@ fn main() {
     loop {
         println!();
         info("1  List removable drives");
-        info("2  Details and health report");
+        info("N  Drive not showing up? (device-level check)");
+        info("I  Drive info: IDs, serial, VID/PID, SMART (any disk)");
+        info("B  Browse files on a drive (any disk, read-only)");
         info("3  Clear read-only / bring online");
         info("4  Repair file system (chkdsk /f)           keeps data");
         info("5  Read surface scan                         keeps data");
         warn("6  Quick fake-capacity probe (~1 min)        ERASES");
         warn("7  Full write + verify test (slow)           ERASES");
         warn("8  Wipe, repartition and format              ERASES");
+        warn("H  Wipe a hard disk / SSD (internal or ext.) ERASES");
+        info("P  Partitions: open Disk Management   F  Windows Format dialog");
         good("G  Diagnose a drive (report + pick fixes)    read-only");
         good("9  Recover deleted / lost files (any disk)  read-only");
         info("T  Windows built-in disk tools (health, fsutil, chkdsk, robocopy, cipher, ...)");
@@ -2072,7 +2283,12 @@ fn main() {
         while user_abort() {}
         match c.to_ascii_uppercase().as_str() {
             "1" => { show_disks(); }
-            "2" => details(),
+            "2" | "I" => details(),
+            "N" => devinfo::device_check(),
+            "B" => browse_disk(),
+            "H" => wipe_any_disk(),
+            "P" => { if let Err(e) = tui::open_gui(tui::Gui::DiskMgmt, None) { bad(&e); } }
+            "F" => { if let Err(e) = tui::open_gui(tui::Gui::Format, None) { bad(&e); } }
             "3" => clear_read_only(),
             "4" => repair_fs(),
             "5" => surface_scan(),

@@ -16,7 +16,7 @@ Builds with the MSVC or GNU Windows toolchain. It's a terminal program: double-c
 
 PowerShell version: double-click `powershell\DriveDoctor.cmd`. It also writes logs to `powershell\logs\`.
 
-## Interface (2.0)
+## Interface (2.x)
 
 On Windows 10/11 consoles DriveDoctor runs as a full-screen terminal UI: sections on the left
 (Drives, Repair, Test, Format and partition, Recover, More), a details pane on the right that shows
@@ -34,6 +34,53 @@ what the highlighted action does and the exact command or IOCTL it runs, and a s
   disks DriveDoctor would refuse are greyed out with the reason.
 
 Consoles without VT support fall back to the numbered menu of 1.x.
+
+## What's new in 2.1
+
+- **Diagnose works on any disk in any state**: sticks that report *No Media* (0 bytes) and card readers
+  with no card are accepted (2.0 refused them), and a device whose every read fails is detected in
+  seconds instead of retrying each sector.
+- **Likely cause** line on top of every diagnosis: **HARDWARE** (device, controller, flash, cable,
+  port), **SOFTWARE** (partition table / file system) or **WINDOWS SETTING** (write-protect policy,
+  offline, read-only flag, no letter). Every WARN/FAIL row is tagged with its layer. A media
+  write-protect (lock switch / controller locked read-only) is now told apart from Windows'
+  clearable read-only attribute.
+- **N  Drive not showing up?** Device-level check for sticks and cards Windows does not list or lists
+  wrong: present devices with Device Manager problem codes (Code 43 *device descriptor request
+  failed*, Code 10, missing/blocked drivers, disabled), readers with no card, sticks with no media,
+  each with hardware/software verdict and next steps. Diagnose runs it automatically when no
+  drive is listed.
+- **I  Drive info**, any disk incl. internal: vendor, model, firmware, serial, bus, PnP device ID,
+  USB instance ID and port, **USB VID:PID with the controller maker** (Alcor, Phison, SMI, Realtek
+  reader, JMicron/ASMedia bridge...), the SD card's own **CID** fields (manufacturer, OEM, name,
+  revision) in native SD slots, media type and rpm, health, **SMART counters** (power-on hours,
+  temperature, wear, uncorrected errors, start/stop and load/unload cycles) and SMART failure
+  prediction.
+- **B  Browse files on a drive** (read-only, any disk): opens Explorer when Windows can read the
+  volume; otherwise lists the files straight from the raw sectors (RAW volume, no drive letter,
+  damaged table) with a folder summary, deleted files marked `[del]`, and copies any of them to
+  another drive.
+- **H  Wipe a hard disk / SSD** (internal or external): quick wipe or zero wipe (`diskpart clean all`),
+  MBR or GPT (GPT forced over 2 TiB), NTFS / exFAT. Any disk except the Windows disk, page-file
+  disks, Windows installs, the disk DriveDoctor runs from, Storage Spaces and virtual disks;
+  internal disks need an extra yes, then `ERASE <n>`. Option 8 (cards and sticks) keeps its
+  removable-only rules. **Partitioning stays in Windows**: P opens Disk Management, F the Format dialog.
+- **Deep scan carves by signature**: JPEG, PNG, GIF, PDF, ZIP/DOCX/XLSX/PPTX and MP4/MOV are found
+  by their structure when the directories are gone (for example a FAT32 card reformatted as exFAT).
+  Only space not used by a live file is carved.
+- **Surface scan bad-sector count is exact** (2.0 counted the rest of a 4 MiB chunk as bad after
+  64 failures in a row; it now probes ahead and re-reads the edges).
+
+## Testing without Windows
+
+`sudo tests/sim/scenarios.sh` runs the real app on Linux against disk images through a Win32
+simulation (`src/sim.rs`, compiled only on non-Windows hosts) with fake `diskpart`, `powershell`,
+`wevtutil` and `chkdsk` (`tests/sim/bin`). Faults are injected per disk: no media, dead controller,
+bad sector ranges, write protection, RAW volumes, Device Manager problem codes, SMART values. It
+covers dead sticks, unrecognised and failing SD cards, HDD wipes, recovery after a wipe or a
+reformat, browsing, partitioning hand-off and drive info. What it cannot cover: the full-screen UI
+(needs a Windows console), the real PowerShell/diskpart output, and real hardware timing.
+`sudo tools/test_undelete.sh` tests the recovery engine on real FAT/exFAT/NTFS images.
 
 ## Diagnose a drive (G)
 
@@ -53,7 +100,7 @@ erasing fixes still need `ERASE <n>`; fixes that need a removable disk are disab
 
 ## Safety rails
 
-- Only disks with bus type **USB, SD or MMC** are listed or accepted.
+- Only disks with bus type **USB, SD or MMC** are listed or accepted (except **H**, the hard-disk wipe, which takes any non-Windows disk with its own checks).
 - Refuses boot/system disks, the disk holding the Windows drive, any page file, or the disk the script runs from.
 - Destructive actions need you to type `ERASE <disk number>`, and abort if the disk's name, serial or size changed since you picked it.
 - Refuses disks that report *fixed* media and are larger than 256 GiB: that is what USB external HDDs/SSDs look like. Override with `--allow-large-fixed` (PowerShell: `-AllowLargeFixed`).
@@ -72,6 +119,11 @@ erasing fixes still need `ERASE <n>`; fixes that need a removable disk are disab
 | 7 | Full write + verify of every sector (H2testw / f3 equivalent). Reports speed, bad sectors, and real capacity. Can then create a partition limited to the verified-good region | **erased** |
 | 8 | diskpart `clean`, MBR, one primary partition aligned to 4 MiB, quick format FAT32 (<= 32 GB) / exFAT / NTFS, assign letter | **erased** |
 | 9 | Recover deleted / lost files from **any** disk, internal ones included (see below) | read-only |
+| N | Drive not showing up? Device-level check (problem codes, no media, readers with no card) | read-only |
+| I | Drive info, any disk: IDs, serial, VID:PID, SD CID, SMART | read-only |
+| B | Browse files on any disk (Explorer, or raw listing that works on RAW / unmounted volumes) | read-only |
+| H | Wipe a hard disk / SSD, internal or external: quick or zero wipe, MBR/GPT, NTFS/exFAT | **erased** |
+| P / F | Partitions: open Disk Management / Windows Format dialog | Windows |
 | T | Windows built-in disk tools (see below) | depends |
 
 ## Windows built-in disk tools (option T)

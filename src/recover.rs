@@ -41,19 +41,51 @@ pub struct Disk {
     pub bad_sectors: u64,
     blk: Vec<u8>,
     blk_off: u64,
+    /// Test builds only: (dead, bad LBA ranges) from the $DD_SIM machine description.
+    #[cfg(not(windows))]
+    faults: (bool, Vec<(u64, u64)>),
+}
+
+/// Test builds only: maps `\\.\PhysicalDriveN` to the image file named in $DD_SIM and returns
+/// the faults to inject. Any other path (an image file) is opened as is.
+#[cfg(not(windows))]
+fn sim_map(path: &str) -> (String, (bool, Vec<(u64, u64)>)) {
+    let none = (path.to_string(), (false, Vec::new()));
+    let Some(n) = path.strip_prefix(r"\\.\PhysicalDrive") else { return none };
+    let Ok(cfg) = std::env::var("DD_SIM") else { return none };
+    for line in fs::read_to_string(cfg).unwrap_or_default().lines() {
+        let t: Vec<&str> = line.split_whitespace().collect();
+        if t.len() < 2 || t[0] != "disk" || t[1] != n { continue; }
+        let get = |k: &str| t.iter().find_map(|x| x.strip_prefix(&format!("{}=", k))).unwrap_or("");
+        let bad = get("bad").split(',').filter_map(|r| { let (a, b) = r.split_once('-')?; Some((a.parse().ok()?, b.parse().ok()?)) }).collect();
+        return (get("img").to_string(), (get("dead") == "1" || get("nomedia") == "1", bad));
+    }
+    none
 }
 
 impl Disk {
     /// Opens a physical drive (`\\.\PhysicalDriveN`, size from IOCTL) or an image file
     /// (size 0 = take the file length). Read access only.
     pub fn open(path: &str, size: u64, sector: u64, label: String) -> io::Result<Disk> {
+        #[cfg(not(windows))]
+        let (path, faults) = sim_map(path);
+        #[cfg(not(windows))]
+        let path = path.as_str();
         let mut f = OpenOptions::new().read(true).open(path)?;
         let size = if size > 0 { size } else { f.seek(SeekFrom::End(0))? };
         let sector = if sector >= 512 && sector.is_power_of_two() { sector } else { 512 };
-        Ok(Disk { f, size, sector, label, bad_sectors: 0, blk: vec![0; BLK as usize], blk_off: u64::MAX })
+        Ok(Disk { f, size, sector, label, bad_sectors: 0, blk: vec![0; BLK as usize], blk_off: u64::MAX,
+            #[cfg(not(windows))] faults })
     }
 
     fn raw(&mut self, off: u64, buf: &mut [u8]) -> io::Result<()> {
+        #[cfg(not(windows))]
+        {
+            let (a, b) = (off / 512, (off + buf.len() as u64 + 511) / 512);
+            if self.faults.0 || self.faults.1.iter().any(|&(x, y)| x < b && a < y) {
+                return Err(io::Error::new(io::ErrorKind::Other, "simulated CRC error"));
+            }
+        }
         self.f.seek(SeekFrom::Start(off))?;
         let mut done = 0;
         while done < buf.len() {
@@ -268,6 +300,8 @@ pub struct VolRef {
     pub boot: Vec<u8>,
     /// Walk live files too (the volume was lost, so everything on it is "deleted").
     pub lost: bool,
+    /// Browse mode: list live files (as "on disk") next to the deleted ones.
+    pub browse: bool,
 }
 
 pub fn detect_fs(b: &[u8]) -> Option<Fs> {
@@ -287,7 +321,7 @@ pub fn detect_fs(b: &[u8]) -> Option<Fs> {
 fn vol_from(d: &mut Disk, off: u64, len: u64, origin: String) -> VolRef {
     let boot = d.bytes(off, 512);
     let fs = detect_fs(&boot);
-    VolRef { off, len, fs, origin, boot, lost: false }
+    VolRef { off, len, fs, origin, boot, lost: false, browse: false }
 }
 
 /// Partitions from the MBR/GPT, or the whole disk when sector 0 is itself a boot sector.
@@ -619,6 +653,7 @@ fn fat_walk(d: &mut Disk, vol: &VolRef, prefix: &str, w: &mut Walk) -> Option<St
     let g = FatGeo::parse(&vol.boot, vol.off)?;
     let fv = FatVol::load(d, g.clone());
     let lost = vol.lost;
+    let browse = vol.browse;
     // stack: (clusters or fixed root, path, deleted?)
     let mut stack: Vec<(Vec<(u64, u64)>, String, bool)> = Vec::new();
     if g.kind == 32 {
@@ -654,10 +689,16 @@ fn fat_walk(d: &mut Disk, vol: &VolRef, prefix: &str, w: &mut Walk) -> Option<St
                     w.recycle_i.insert(format!("{}/{}", path, e.name).to_ascii_uppercase(), orig);
                 }
             }
-            let want = deleted || lost || (in_bin && !e.name.starts_with("$I") && !e.name.eq_ignore_ascii_case("desktop.ini"));
+            if !deleted && !lost {
+                // live file data: the deep scan / carver must not report it as a lost file
+                if let (Data::Runs(r), _, _) = fat_file_data(&fv, e.clus, e.size as u64, false, true) {
+                    for (o, l) in r { if o != u64::MAX { w.covered.add(o, l); } }
+                }
+            }
+            let want = deleted || lost || browse || (in_bin && !e.name.starts_with("$I") && !e.name.eq_ignore_ascii_case("desktop.ini"));
             if !want { continue; }
             let (data, cond, note) = fat_file_data(&fv, e.clus, e.size as u64, deleted, !lost);
-            let how = if lost { "lost partition" } else if deleted { "deleted" } else { "recycle bin" };
+            let how = if lost { "lost partition" } else if deleted { "deleted" } else if in_bin { "recycle bin" } else { "on disk" };
             w.items.push(Item { path: format!("{}{}", prefix, p), size: e.size as u64, mtime: e.mtime, how, cond, note, data });
         }
     }
@@ -854,6 +895,7 @@ fn exfat_walk(d: &mut Disk, vol: &VolRef, prefix: &str, w: &mut Walk) -> Option<
     let g = ExGeo::parse(&vol.boot, vol.off)?;
     let ev = ex_load(d, g);
     let lost = vol.lost;
+    let browse = vol.browse;
     let check = !lost && !ev.bitmap.is_empty();
     let root = ev.chain(ev.g.root, 1 << 16);
     let mut rr = Vec::new();
@@ -884,11 +926,15 @@ fn exfat_walk(d: &mut Disk, vol: &VolRef, prefix: &str, w: &mut Walk) -> Option<
                     w.recycle_i.insert(format!("{}/{}", path, e.name).to_ascii_uppercase(), orig);
                 }
             }
-            let want = deleted || lost || (in_bin && !e.name.starts_with("$I") && !e.name.eq_ignore_ascii_case("desktop.ini"));
+            if !deleted && !lost {
+                let (r, _, _) = ev.data(e.first, e.len, e.nofat, false, false);
+                for (o, l) in r { if o != u64::MAX { w.covered.add(o, l); } }
+            }
+            let want = deleted || lost || browse || (in_bin && !e.name.starts_with("$I") && !e.name.eq_ignore_ascii_case("desktop.ini"));
             if !want { continue; }
             let (r, mut cond, mut note) = ev.data(e.first, e.len, e.nofat, deleted, check);
             if deleted && !e.chk_ok && cond == Cond::Good { cond = Cond::Likely; note = "entry checksum mismatch".into(); }
-            let how = if lost { "lost partition" } else if deleted { "deleted" } else { "recycle bin" };
+            let how = if lost { "lost partition" } else if deleted { "deleted" } else if in_bin { "recycle bin" } else { "on disk" };
             w.items.push(Item { path: format!("{}{}", prefix, p), size: e.len, mtime: e.mtime, how, cond, note, data: Data::Runs(r) });
         }
     }
@@ -1117,7 +1163,7 @@ fn nt_items(g: &NtGeo, recs: &HashMap<u64, NtRec>, ext: &HashMap<u64, Vec<(u64, 
         if !(all || !r.in_use || in_bin) { continue; }
         let n = &r.name.as_ref().unwrap().0;
         if in_bin && (n.starts_with("$I") || n.eq_ignore_ascii_case("desktop.ini")) { continue; }
-        let how = if in_bin { "recycle bin" } else { how };
+        let how = if in_bin { "recycle bin" } else if r.in_use && how == "deleted" { "on disk" } else { how };
         let check = if r.in_use { None } else { bv };
         let (data, cond, note) = if let Some(v) = &r.resident {
             (Data::Inline(v.clone()), Cond::Good, "resident in MFT".to_string())
@@ -1208,7 +1254,16 @@ fn ntfs_walk(d: &mut Disk, vol: &VolRef, prefix: &str, w: &mut Walk, progress: &
         }
     }
     let lost = vol.lost;
-    nt_items(&g, &recs, &ext, if lost { None } else { Some(&nv) }, prefix, if lost { "lost partition" } else { "deleted" }, lost, w.items, &mut w.recycle_i);
+    if !lost {
+        for r in recs.values() {
+            if !r.in_use || r.dir || !r.has_data || r.resident.is_some() || r.base_ref != 0 { continue; }
+            let mut parts = r.runs.clone();
+            if let Some(e) = ext.get(&r.num) { parts.extend(e.iter().cloned()); }
+            let (runs, _, _) = nt_runs_to_data(&g, parts, r.size, None);
+            for (o, l) in runs { if o != u64::MAX { w.covered.add(o, l); } }
+        }
+    }
+    nt_items(&g, &recs, &ext, if lost { None } else { Some(&nv) }, prefix, if lost { "lost partition" } else { "deleted" }, lost || vol.browse, w.items, &mut w.recycle_i);
     Some(format!("{} MFT records", recs.len()))
 }
 
@@ -1262,7 +1317,7 @@ fn ntfs_base_of_vbr(d: &mut Disk, o: u64, b: &[u8]) -> Option<u64> {
 struct DeepFat { off: u64, ents: Vec<FatEnt> }
 struct DeepEx { off: u64, ent: ExEnt }
 
-pub struct DeepStats { pub vbrs: usize, pub mft: usize, pub fat_dirs: usize, pub ex_sets: usize, pub new_vols: usize, pub bytes: u64, pub stopped: bool }
+pub struct DeepStats { pub carved: usize, pub vbrs: usize, pub mft: usize, pub fat_dirs: usize, pub ex_sets: usize, pub new_vols: usize, pub bytes: u64, pub stopped: bool }
 
 fn plausible_fat_sector(s: &[u8]) -> bool {
     // fast pre-check: first entry must look like a directory entry
@@ -1278,7 +1333,7 @@ fn plausible_fat_sector(s: &[u8]) -> bool {
 /// One sequential pass over [from, to). Returns new items (not already in `known`).
 pub fn deep_scan(d: &mut Disk, vols: &mut Vec<VolRef>, covered: &Covered, known: &[Item],
                  progress: &mut dyn FnMut(u64, u64) -> bool) -> (Vec<Item>, DeepStats) {
-    let mut st = DeepStats { vbrs: 0, mft: 0, fat_dirs: 0, ex_sets: 0, new_vols: 0, bytes: 0, stopped: false };
+    let mut st = DeepStats { carved: 0, vbrs: 0, mft: 0, fat_dirs: 0, ex_sets: 0, new_vols: 0, bytes: 0, stopped: false };
     let mut vbrs: Vec<(u64, Fs, Vec<u8>)> = Vec::new();
     let mut ntrecs: Vec<(u64, NtRec)> = Vec::new();
     let mut fat: Vec<DeepFat> = Vec::new();
@@ -1289,6 +1344,7 @@ pub fn deep_scan(d: &mut Disk, vols: &mut Vec<VolRef>, covered: &Covered, known:
     let mut buf = vec![0u8; (CH + OV) as usize];
     let mut off = 0u64;
     let mut last_ex_end = 0u64;
+    let mut carves: Vec<(u64, Carve)> = Vec::new();
     while off < size {
         let len = (CH + OV).min(size - off);
         let len_al = ((len + d.sector - 1) / d.sector * d.sector) as usize;
@@ -1301,6 +1357,7 @@ pub fn deep_scan(d: &mut Disk, vols: &mut Vec<VolRef>, covered: &Covered, known:
             let s = &buf[i..(i + 512).min(len_al)];
             if s.len() < 512 { break; }
             if covered.contains(abs) { i += 512; continue; }
+            if let Some(k) = carve_sig(s) { carves.push((abs, k)); }
             if s[510] == 0x55 && s[511] == 0xAA {
                 if let Some(fs) = detect_fs(s) { vbrs.push((abs, fs, s.to_vec())); st.vbrs += 1; }
             }
@@ -1386,7 +1443,7 @@ pub fn deep_scan(d: &mut Disk, vols: &mut Vec<VolRef>, covered: &Covered, known:
         if len == 0 || base + len > size + (1 << 20) { continue; }
         if vols.iter().any(|v| v.lost && v.off == base) { continue; }
         let how = if vols.iter().any(|v| v.off == base) { "old file system under a reformatted volume" } else { "lost volume" };
-        vols.push(VolRef { off: base, len, fs: Some(*fs), origin: format!("{} {} at {}", how, fs.name(), fmt_bytes(base)), boot: b.clone(), lost: true });
+        vols.push(VolRef { off: base, len, fs: Some(*fs), origin: format!("{} {} at {}", how, fs.name(), fmt_bytes(base)), boot: b.clone(), lost: true, browse: false });
         st.new_vols += 1;
     }
 
@@ -1568,10 +1625,135 @@ pub fn deep_scan(d: &mut Disk, vols: &mut Vec<VolRef>, covered: &Covered, known:
             }
         }
     }
+
+    // ---- signature carving: files whose directory entries are gone (formatted with another
+    // file system, overwritten root, ...). Skips starts that a named file already covers.
+    let named: HashSet<u64> = known.iter().chain(items.iter()).map(|it| it.first_off()).collect();
+    let mut taken_end = 0u64;
+    let mut n_carved = 0usize;
+    for (o, k) in carves {
+        if o < taken_end || named.contains(&o) { continue; }
+        let Some(len) = carve_len(d, o, k) else { continue };
+        taken_end = o + len;
+        n_carved += 1;
+        let ext = if k == Carve::Zip {
+            // Office Open XML documents are zips: name them by what is inside
+            let h = d.bytes(o, 8192);
+            let has = |n: &[u8]| h.windows(n.len()).any(|w| w == n);
+            if has(b"word/") { "docx" } else if has(b"xl/") { "xlsx" } else if has(b"ppt/") { "pptx" } else { "zip" }
+        } else { k.ext() };
+        items.push(Item { path: format!("carved/{}/f{:010}.{}", ext, o / 512, ext), size: len, mtime: None, how: "carved (signature)",
+            cond: Cond::Likely, note: "no name: found by file signature, assumed contiguous".into(), data: Data::Runs(vec![(o, len)]) });
+    }
+    st.carved = n_carved;
     (items, st)
 }
 
 fn size_limit(d: &Disk) -> u64 { d.size }
+
+// ===================================================================== signature carving
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Carve { Jpeg, Png, Pdf, Zip, Mp4, Gif }
+
+impl Carve {
+    fn ext(&self) -> &'static str {
+        match self { Carve::Jpeg => "jpg", Carve::Png => "png", Carve::Pdf => "pdf", Carve::Zip => "zip", Carve::Mp4 => "mp4", Carve::Gif => "gif" }
+    }
+}
+
+/// File type whose header starts this sector, if any.
+fn carve_sig(s: &[u8]) -> Option<Carve> {
+    if s[0] == 0xFF && s[1] == 0xD8 && s[2] == 0xFF && (s[3] == 0xE0 || s[3] == 0xE1 || s[3] == 0xDB || s[3] == 0xEE) { return Some(Carve::Jpeg); }
+    if &s[0..8] == b"\x89PNG\r\n\x1a\n" { return Some(Carve::Png); }
+    if &s[0..5] == b"%PDF-" { return Some(Carve::Pdf); }
+    if &s[0..4] == b"PK\x03\x04" { return Some(Carve::Zip); }
+    if &s[4..8] == b"ftyp" && s[8..12].iter().all(|c| c.is_ascii_alphanumeric() || *c == b' ') && (8..=256).contains(&u32::from_be_bytes([s[0], s[1], s[2], s[3]])) { return Some(Carve::Mp4); }
+    if &s[0..6] == b"GIF89a" || &s[0..6] == b"GIF87a" { return Some(Carve::Gif); }
+    None
+}
+
+/// Length of a carved file from its own structure (None = not a plausible file).
+fn carve_len(d: &mut Disk, o: u64, k: Carve) -> Option<u64> {
+    const MAX: u64 = 4 << 30;
+    let lim = (d.size - o).min(MAX);
+    // reads forward in 1 MiB windows; f(window, window_offset) returns Some(end) when done
+    let scan = |d: &mut Disk, start: u64, f: &mut dyn FnMut(&[u8], u64) -> Option<Option<u64>>| -> Option<u64> {
+        let mut p = start;
+        while p < lim {
+            let w = d.bytes(o + p, ((1u64 << 20) + 16).min(lim - p) as usize);
+            if let Some(r) = f(&w, p) { return r; }
+            p += 1 << 20;
+        }
+        None
+    };
+    match k {
+        Carve::Jpeg => {
+            // walk segments to the start of scan, then find EOI (FF D9) in the entropy-coded data
+            let mut p = 2u64;
+            loop {
+                let h = d.bytes(o + p, 4);
+                if h[0] != 0xFF { return None; }
+                let m = h[1];
+                if m == 0xD8 || (0xD0..=0xD7).contains(&m) || m == 0x01 { p += 2; continue; }
+                let len = u16::from_be_bytes([h[2], h[3]]) as u64;
+                if len < 2 { return None; }
+                p += 2 + len;
+                if m == 0xDA { break; }
+                if p > lim { return None; }
+            }
+            scan(d, p, &mut |w, wo| {
+                for i in 0..w.len().saturating_sub(1).min(1 << 20) {
+                    if w[i] == 0xFF && w[i + 1] == 0xD9 { return Some(Some(wo + i as u64 + 2)); }
+                }
+                None
+            })
+        }
+        Carve::Png => {
+            let mut p = 8u64;
+            loop {
+                let h = d.bytes(o + p, 8);
+                let len = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as u64;
+                if !h[4..8].iter().all(|c| c.is_ascii_alphabetic()) || len > lim { return None; }
+                p += 12 + len;
+                if &h[4..8] == b"IEND" { return Some(p); }
+                if p > lim { return None; }
+            }
+        }
+        Carve::Mp4 => {
+            let mut p = 0u64;
+            let mut boxes = 0;
+            loop {
+                let h = d.bytes(o + p, 16);
+                let mut len = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as u64;
+                let ty = &h[4..8];
+                if !ty.iter().all(|c| c.is_ascii_alphanumeric() || *c == b' ' || *c == 0xA9) { break; }
+                if len == 1 { len = u64::from_be_bytes(h[8..16].try_into().unwrap()); }
+                if len < 8 || p + len > lim { break; }
+                p += len;
+                boxes += 1;
+            }
+            if boxes >= 2 { Some(p) } else { None }
+        }
+        Carve::Pdf => scan(d, 0, &mut |w, wo| {
+            let n = w.len().min(1 << 20);
+            (0..n.saturating_sub(5)).find(|&i| &w[i..i + 5] == b"%%EOF").map(|i| {
+                let mut e = wo + i as u64 + 5;
+                while e < lim && matches!(d_peek(w, (e - wo) as usize), Some(b'\r') | Some(b'\n')) { e += 1; }
+                Some(e)
+            })
+        }),
+        Carve::Zip => scan(d, 0, &mut |w, wo| {
+            let n = w.len().min(1 << 20);
+            (0..n.saturating_sub(22)).find(|&i| &w[i..i + 4] == b"PK\x05\x06").map(|i| Some(wo + i as u64 + 22 + u16::from_le_bytes([w[i + 20], w[i + 21]]) as u64))
+        }),
+        Carve::Gif => scan(d, 6, &mut |w, wo| {
+            let n = w.len().min(1 << 20);
+            (0..n.saturating_sub(2)).find(|&i| w[i] == 0x00 && w[i + 1] == 0x3B).map(|i| Some(wo + i as u64 + 2))
+        }),
+    }
+}
+
+fn d_peek(w: &[u8], i: usize) -> Option<u8> { w.get(i).copied() }
 
 // ===================================================================== writing recovered files
 fn sanitize(component: &str) -> String {
@@ -1696,10 +1878,22 @@ fn stamp() -> String {
 }
 
 /// Full interactive undelete session. `dest_ok` checks the output folder is not on the source.
-pub fn session(d: &mut Disk, dest_ok: &dyn Fn(&Path) -> Result<(), String>) {
+pub fn session(d: &mut Disk, dest_ok: &dyn Fn(&Path) -> Result<(), String>) { session_mode(d, dest_ok, false) }
+
+/// Browse what is on a disk, straight from the raw sectors: works when Windows shows the volume
+/// as RAW, has no letter for it, or does not mount it at all. Live and deleted files are listed;
+/// any of them can be copied out.
+pub fn browse(d: &mut Disk, dest_ok: &dyn Fn(&Path) -> Result<(), String>) { session_mode(d, dest_ok, true) }
+
+fn session_mode(d: &mut Disk, dest_ok: &dyn Fn(&Path) -> Result<(), String>, browse: bool) {
     println!();
-    head(&format!("Recover deleted files from {} ({}). The source is opened read-only.", d.label, fmt_bytes(d.size)));
+    if browse {
+        head(&format!("Files on {} ({}), read from the raw sectors. The disk is opened read-only.", d.label, fmt_bytes(d.size)));
+    } else {
+        head(&format!("Recover deleted files from {} ({}). The source is opened read-only.", d.label, fmt_bytes(d.size)));
+    }
     let mut vols = find_volumes(d);
+    for v in vols.iter_mut() { v.browse = browse; }
     if vols.is_empty() { warn("No partition table and no file system at sector 0 (blank, wiped or RAW)."); }
     for (i, v) in vols.iter().enumerate() {
         info(&format!("Volume {}: {} at {}  {}  {}", i + 1, v.fs.map(|f| f.name()).unwrap_or_else(|| "unknown/RAW".into()), fmt_bytes(v.off), fmt_bytes(v.len), v.origin));
@@ -1713,24 +1907,29 @@ pub fn session(d: &mut Disk, dest_ok: &dyn Fn(&Path) -> Result<(), String>) {
         let before = items.len();
         let mut pr = progress_printer("Reading MFT");
         match scan_volume(d, i, &v, &mut items, &mut covered, &mut pr) {
-            Some(s) => info(&format!("Volume {}: scanned {}, {} deleted/recycled files", i + 1, s, items.len() - before)),
+            Some(s) => info(&format!("Volume {}: scanned {}, {} {}", i + 1, s, items.len() - before, if browse { "files" } else { "deleted/recycled files" })),
             None => warn(&format!("Volume {}: file system structures unreadable; the deep scan may still find files.", i + 1)),
         }
     }
     covered.finish();
     dim(&format!("quick scan took {:.1} s", t0.elapsed().as_secs_f64()));
     let formatted_hint = items.is_empty() || vols.iter().all(|v| v.fs.is_none());
-    println!();
-    info("Deep scan reads the whole disk once and finds files from before a format, deleted partitions,");
-    info("and old MFT records/directories. Takes about as long as the read surface scan.");
-    let deep = if formatted_hint { !matches!(prompt("Run deep scan? [Y/n]").as_deref(), Some(s) if s.to_ascii_lowercase().starts_with('n')) } else { no_default("Run deep scan? [y/N]") };
+    let skip_deep = browse && !vols.iter().all(|v| v.fs.is_none());
+    if !skip_deep {
+        println!();
+        info("Deep scan reads the whole disk once and finds files from before a format, deleted partitions,");
+        info("and old MFT records/directories, and carves photos/videos/documents by signature.");
+        info("Takes about as long as the read surface scan.");
+    }
+    let deep = if skip_deep { false }
+        else if formatted_hint { !matches!(prompt("Run deep scan? [Y/n]").as_deref(), Some(s) if s.to_ascii_lowercase().starts_with('n')) } else { no_default("Run deep scan? [y/N]") };
     if deep {
         while user_abort() {}
         let mut pr = progress_printer("Deep scan");
         let nv = vols.len();
         let (found, st) = deep_scan(d, &mut vols, &covered, &items, &mut pr);
-        info(&format!("Deep scan: {} boot sectors, {} MFT records, {} FAT dir sectors, {} exFAT entry sets -> {} new files",
-            st.vbrs, st.mft, st.fat_dirs, st.ex_sets, found.len()));
+        info(&format!("Deep scan: {} boot sectors, {} MFT records, {} FAT dir sectors, {} exFAT entry sets, {} carved by signature -> {} new files",
+            st.vbrs, st.mft, st.fat_dirs, st.ex_sets, st.carved, found.len()));
         items.extend(found);
         for v in &vols[nv..] {
             good(&format!("Found a lost {} volume at {} ({}); its files are in the list as 'lost partition'.", v.fs.map(|f| f.name()).unwrap_or_default(), fmt_bytes(v.off), fmt_bytes(v.len)));
@@ -1742,6 +1941,21 @@ pub fn session(d: &mut Disk, dest_ok: &dyn Fn(&Path) -> Result<(), String>) {
         return;
     }
     items.sort_by(|a, b| a.path.to_ascii_lowercase().cmp(&b.path.to_ascii_lowercase()));
+    if browse {
+        let live = items.iter().filter(|i| i.how == "on disk").count();
+        println!();
+        head(&format!("{} files on the disk, {} deleted / recycled / lost. Folders:", live, items.len() - live));
+        let mut dirs: Vec<(String, usize, u64)> = Vec::new();
+        for it in &items {
+            // <volume prefix>/<up to two folder levels>/
+            let parts: Vec<&str> = it.path.split('/').collect();
+            let dirs_n = parts.len().saturating_sub(2).min(2);
+            let key = if dirs_n == 0 { format!("{}/ (files at the top level)", parts[0]) } else { format!("{}/{}/", parts[0], parts[1..1 + dirs_n].join("/")) };
+            match dirs.iter_mut().find(|x| x.0 == key) { Some(x) => { x.1 += 1; x.2 += it.size; } None => dirs.push((key, 1, it.size)) }
+        }
+        for (k, n, b) in dirs.iter().take(30) { info(&format!("  {:<50} {:>6} files  {:>10}", k, n, fmt_bytes(*b))); }
+        if dirs.len() > 30 { dim(&format!("... {} more folders", dirs.len() - 30)); }
+    }
 
     let mut filter = String::new();
     loop {
@@ -1758,12 +1972,13 @@ pub fn session(d: &mut Disk, dest_ok: &dyn Fn(&Path) -> Result<(), String>) {
         dim(&format!("types: {}", ev.iter().take(10).map(|(e, n)| format!("{} {}", if e.is_empty() { "(none)" } else { e }, n)).collect::<Vec<_>>().join(", ")));
         for (n, it) in sel.iter().enumerate().take(40) {
             let c = match it.cond { Cond::Good => crate::paint("92", "good  "), Cond::Likely => crate::paint("96", "likely"), Cond::Overwritten => crate::paint("91", "overwr"), Cond::NoData => crate::paint("90", "nodata") };
-            println!("  {:>4}  {}  {:>10}  {:<16}  {}", n + 1, c, fmt_bytes(it.size), it.mtime.map(fmt_time).unwrap_or_default(), it.path);
+            let tag = if !browse { "" } else if it.how == "on disk" { "      " } else { "[del] " };
+            println!("  {:>4}  {}  {}{:>10}  {:<16}  {}", n + 1, c, tag, fmt_bytes(it.size), it.mtime.map(fmt_time).unwrap_or_default(), it.path);
         }
         if sel.len() > 40 { dim(&format!("... {} more (narrow with a filter)", sel.len() - 40)); }
         println!();
         info("Filter: text in the path or an extension (jpg, *.mp4, DCIM, \"jpg png\").  Blank filter = all.");
-        info("Recover: A = all matching files, G = matching good/likely only, or numbers from the list like 3,7-9.");
+        info(&format!("{}: A = all matching files, G = matching good/likely only, or numbers from the list like 3,7-9.", if browse { "Copy out" } else { "Recover" }));
         let Some(ans) = prompt("F <filter> / A / G / numbers / Q") else { return };
         let a = ans.trim();
         let up = a.to_ascii_uppercase();
