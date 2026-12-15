@@ -16,6 +16,9 @@
 //!      FAT/exFAT/NTFS with a deep scan for formatted drives, plus launchers for
 //!      Windows File Recovery, PhotoRec and TestDisk, and disk imaging
 //!
+//!   T  Windows built-in disk tools: Storage cmdlets, fsutil, chkdsk, winsat, robocopy,
+//!      cipher /w, convert, Optimize-Volume, pnputil, manage-bde, format /P
+//!
 //! Command line: `drivedoctor --list` prints the drive list and exits;
 //! `drivedoctor --undelete-image <file>` runs the undelete on a disk image.
 
@@ -1590,6 +1593,241 @@ fn recovery_menu() {
     }
 }
 
+// ===================================================================== Windows built-in disk tools
+// Thin wrappers over commands that ship with Windows. Each prints the exact command first, so the
+// menu doubles as a cheat sheet.
+
+fn show_cmd(line: &str) { println!("  {}", paint("90", &format!("> {}", line))); }
+
+fn run_tool(exe: &str, args: &[String]) -> i32 {
+    show_cmd(&format!("{} {}", exe, args.join(" ")));
+    match Command::new(exe).args(args).status() {
+        Ok(s) => s.code().unwrap_or(-1),
+        Err(e) => { bad(&format!("Could not start {}: {}", exe, e)); -1 }
+    }
+}
+
+fn run_ps(script: &str) -> i32 {
+    show_cmd(&format!("powershell: {}", script));
+    match Command::new("powershell.exe").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script]).status() {
+        Ok(s) => s.code().unwrap_or(-1),
+        Err(e) => { bad(&format!("Could not start PowerShell: {}", e)); -1 }
+    }
+}
+
+/// Picks one drive letter of a disk (asks when there are several).
+fn pick_letter(d: &DiskInfo) -> Option<char> {
+    if d.letters.is_empty() {
+        warn("This disk has no mounted volume with a drive letter (use 'Assign a drive letter' first).");
+        return None;
+    }
+    if d.letters.len() == 1 { return Some(d.letters[0].0); }
+    let a = prompt(&format!("Which volume ({})", d.letters_str()))?;
+    match a.chars().next().map(|c| c.to_ascii_uppercase()) {
+        Some(c) if d.letters.iter().any(|x| x.0 == c) => Some(c),
+        _ => { warn("Not one of the listed letters."); None }
+    }
+}
+
+fn ps_quote(s: &str) -> String { format!("'{}'", s.replace('\'', "''")) }
+
+fn wt_health() {
+    let Some(d) = select_source_disk() else { return };
+    let n = d.num;
+    run_ps(&format!(
+        "$p = Get-PhysicalDisk | Where-Object DeviceId -eq '{n}'; \
+         if (-not $p) {{ 'Storage subsystem does not list disk {n}.'; exit }}; \
+         $p | Format-List FriendlyName,SerialNumber,BusType,MediaType,HealthStatus,OperationalStatus,Size,LogicalSectorSize,PhysicalSectorSize,FirmwareVersion; \
+         $r = $p | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue; \
+         if ($r) {{ $r | Format-List Temperature,TemperatureMax,Wear,ReadErrorsTotal,ReadErrorsUncorrected,WriteErrorsTotal,WriteErrorsUncorrected,PowerOnHours,StartStopCycleCount,LoadUnloadCycleCount }} \
+         else {{ 'No reliability (SMART) counters exposed: normal for SD cards and most USB sticks.' }}"));
+}
+
+fn wt_fsinfo() {
+    let Some(d) = select_source_disk() else { return };
+    let Some(l) = pick_letter(&d) else { return };
+    let v = format!("{}:", l);
+    run_tool("fsutil.exe", &["fsinfo".into(), "volumeinfo".into(), v.clone()]);
+    run_tool("fsutil.exe", &["fsinfo".into(), "sectorinfo".into(), v.clone()]);
+    if volume_info(l).map(|x| x.fs.eq_ignore_ascii_case("NTFS")).unwrap_or(false) {
+        run_tool("fsutil.exe", &["fsinfo".into(), "ntfsinfo".into(), v.clone()]);
+        run_tool("fsutil.exe", &["repair".into(), "query".into(), v.clone()]);
+    }
+    run_tool("fsutil.exe", &["dirty".into(), "query".into(), v]);
+}
+
+fn wt_volumes() {
+    run_ps("Get-Volume | Sort-Object DriveLetter | Format-Table -AutoSize DriveLetter,FileSystemLabel,FileSystem,DriveType,HealthStatus,@{n='Size';e={'{0:N1} GB' -f ($_.Size/1GB)}},@{n='Free';e={'{0:N1} GB' -f ($_.SizeRemaining/1GB)}},UniqueId");
+    run_tool("mountvol.exe", &[]);
+}
+
+fn wt_check_readonly() {
+    let Some(d) = select_source_disk() else { return };
+    let Some(l) = pick_letter(&d) else { return };
+    let ntfs = volume_info(l).map(|x| x.fs.eq_ignore_ascii_case("NTFS")).unwrap_or(false);
+    // NTFS: /scan is an online check; FAT/exFAT: chkdsk without /f only reports
+    let mut a = vec![format!("{}:", l)];
+    if ntfs { a.push("/scan".into()); }
+    let code = run_tool("chkdsk.exe", &a);
+    if code == 0 { good("No problems found."); } else { warn(&format!("chkdsk exit code {}: problems found. 'Repair' fixes them.", code)); }
+}
+
+fn wt_chkdsk_r() {
+    let Some(d) = select_disk() else { return };
+    let Some(l) = pick_letter(&d) else { return };
+    info("chkdsk /r checks the file system AND reads every cluster, moving data off unreadable ones. Slow on big cards.");
+    if !no_default(&format!("Run chkdsk {}: /r /x (dismounts the volume)? [y/N]", l)) { return; }
+    run_tool("chkdsk.exe", &[format!("{}:", l), "/r".into(), "/x".into()]);
+}
+
+fn wt_benchmark() {
+    let Some(d) = select_source_disk() else { return };
+    let Some(l) = pick_letter(&d) else { return };
+    info("WinSAT disk test: sequential and random reads (it does not write to the volume).");
+    run_tool("winsat.exe", &["disk".into(), "-drive".into(), l.to_string()]);
+}
+
+fn wt_optimize() {
+    let Some(d) = select_source_disk() else { return };
+    let Some(l) = pick_letter(&d) else { return };
+    info("1  Analyze fragmentation    2  ReTrim (tell flash which blocks are free; SSDs, some cards)    3  Defragment");
+    let Some(c) = prompt("Choice") else { return };
+    let op = match c.as_str() { "1" => "-Analyze", "2" => "-ReTrim", "3" => "-Defrag", _ => return };
+    run_ps(&format!("Optimize-Volume -DriveLetter {} {} -Verbose", l, op));
+}
+
+fn wt_reset_reader() {
+    let Some(d) = select_source_disk() else { return };
+    info("Restarts the disk's device node (like unplugging and replugging it). Close any open files on it first.");
+    if !no_default(&format!("Restart device for disk {}? [y/N]", d.num)) { return; }
+    run_ps(&format!(
+        "$id = (Get-CimInstance Win32_DiskDrive -Filter 'Index={}').PNPDeviceID; \
+         if (-not $id) {{ 'Device not found.'; exit 1 }}; \
+         Write-Host \"pnputil /restart-device $id\"; pnputil /restart-device \"$id\"", d.num));
+}
+
+fn wt_robocopy() {
+    let Some(d) = select_source_disk() else { return };
+    let Some(l) = pick_letter(&d) else { return };
+    info("Copies every file off the volume, retrying bad reads twice and skipping what stays unreadable.");
+    let Some(dest) = ask_dest(&d) else { return };
+    let log = dest.join("robocopy.log");
+    let code = run_tool("robocopy.exe", &[format!("{}:\\", l), dest.display().to_string(), "/E".into(), "/R:2".into(), "/W:1".into(),
+        "/COPY:DAT".into(), "/DCOPY:T".into(), "/XJ".into(), "/XD".into(), "$RECYCLE.BIN".into(), "System Volume Information".into(),
+        "/NP".into(), "/TEE".into(), format!("/LOG:{}", log.display())]);
+    // robocopy: 0-7 success (bit flags), 8+ some files failed
+    if (0..8).contains(&code) { good(&format!("Done. Log: {}", log.display())); } else { warn(&format!("Some files could not be copied (exit {}). See {}", code, log.display())); }
+}
+
+fn wt_letter() {
+    let Some(d) = select_disk() else { return };
+    let n = d.num;
+    run_ps(&format!("Get-Partition -DiskNumber {} | Format-Table -AutoSize PartitionNumber,DriveLetter,@{{n='Size';e={{'{{0:N1}} GB' -f ($_.Size/1GB)}}}},Type", n));
+    let Some(p) = prompt("Partition number") else { return };
+    let Ok(p) = p.trim().parse::<u32>() else { return };
+    let Some(l) = prompt("New letter (blank = next free)") else { return };
+    let l = l.trim().trim_end_matches(':').to_ascii_uppercase();
+    if l.is_empty() {
+        run_ps(&format!("Add-PartitionAccessPath -DiskNumber {} -PartitionNumber {} -AssignDriveLetter", n, p));
+    } else if l.len() == 1 && l.chars().all(|c| c.is_ascii_alphabetic()) {
+        run_ps(&format!("Set-Partition -DiskNumber {} -PartitionNumber {} -NewDriveLetter {}", n, p, l));
+    } else { warn("Not a drive letter."); }
+}
+
+fn wt_label() {
+    let Some(d) = select_disk() else { return };
+    let Some(l) = pick_letter(&d) else { return };
+    let Some(name) = prompt("New label (blank = remove label)") else { return };
+    run_ps(&format!("Set-Volume -DriveLetter {} -NewFileSystemLabel {}", l, ps_quote(name.trim())));
+}
+
+fn wt_bitlocker() {
+    let Some(d) = select_source_disk() else { return };
+    let Some(l) = pick_letter(&d) else { return };
+    run_tool("manage-bde.exe", &["-status".into(), format!("{}:", l)]);
+}
+
+fn wt_wipe_free() {
+    let Some(d) = select_disk() else { return };
+    let Some(l) = pick_letter(&d) else { return };
+    warn("cipher /w overwrites all FREE space (0x00, 0xFF, random). Existing files stay; deleted files become");
+    warn("unrecoverable for good. Takes as long as writing the whole free space three times.");
+    if !no_default(&format!("Wipe free space on {}:? [y/N]", l)) { return; }
+    run_tool("cipher.exe", &[format!("/w:{}:\\", l)]);
+}
+
+fn wt_convert() {
+    let Some(d) = select_disk() else { return };
+    let Some(l) = pick_letter(&d) else { return };
+    let fs = volume_info(l).map(|v| v.fs).unwrap_or_default();
+    if !fs.to_ascii_uppercase().starts_with("FAT") || fs.eq_ignore_ascii_case("exFAT") {
+        warn(&format!("{}: is {}. convert only turns FAT/FAT32 into NTFS (exFAT is not supported).", l, if fs.is_empty() { "RAW" } else { &fs }));
+        return;
+    }
+    info("Converts FAT32 -> NTFS in place, keeping the files. There is no way back except reformatting.");
+    if !no_default(&format!("Convert {}: to NTFS? [y/N]", l)) { return; }
+    run_tool("cmd.exe", &["/c".into(), format!("convert {}: /FS:NTFS /X", l)]);
+}
+
+fn wt_zero_format() {
+    let Some(d) = select_disk() else { return };
+    let Some(l) = pick_letter(&d) else { return };
+    if !confirm_destructive(&d, &format!("Full format of {}: with a zero pass (format /P:1)", l)) { return; }
+    info("A zero pass writes every sector once: roughly the card's size divided by its write speed.");
+    let fs = choose_fs(d.size);
+    let label = prompt("Label (blank = none)").unwrap_or_default();
+    // format.com asks for the current label and Y/N on its own console prompts
+    let mut a = vec!["/c".to_string(), format!("format {}: /FS:{} /P:1", l, fs)];
+    if !label.trim().is_empty() { a[1].push_str(&format!(" /V:{}", label.trim().replace(' ', "_"))); }
+    run_tool("cmd.exe", &a);
+}
+
+fn windows_tools_menu() {
+    loop {
+        println!();
+        head("Windows built-in disk tools (each shows the command it runs)");
+        info("Read-only, any disk:");
+        info("  1  Health / reliability counters        Get-PhysicalDisk, Get-StorageReliabilityCounter");
+        info("  2  File system details                  fsutil fsinfo, fsutil dirty query");
+        info("  3  All volumes, incl. without letters   Get-Volume, mountvol");
+        info("  4  Check file system, no changes        chkdsk /scan");
+        info("  5  Read speed benchmark                 winsat disk");
+        info("  6  BitLocker status                     manage-bde -status");
+        info("  7  Copy all files off a flaky card      robocopy /R:2 /W:1");
+        info("Changes something (USB/SD/MMC disks only for 8-11):");
+        info("  8  Assign / change drive letter         Set-Partition, Add-PartitionAccessPath");
+        info("  9  Change volume label                  Set-Volume");
+        info(" 10  Repair + bad-sector scan             chkdsk /r");
+        info(" 11  Convert FAT32 to NTFS, keeping files convert /FS:NTFS");
+        info(" 12  Optimize: analyze / TRIM / defrag    Optimize-Volume");
+        info(" 13  Restart the drive / card reader      pnputil /restart-device");
+        warn(" 14  Wipe free space (deleted files)      cipher /w            destroys deleted data");
+        warn(" 15  Full format with zero pass           format /P:1          ERASES");
+        info("  B  Back");
+        let Some(c) = prompt("Choice") else { return };
+        while user_abort() {}
+        match c.to_ascii_uppercase().as_str() {
+            "1" => wt_health(),
+            "2" => wt_fsinfo(),
+            "3" => wt_volumes(),
+            "4" => wt_check_readonly(),
+            "5" => wt_benchmark(),
+            "6" => wt_bitlocker(),
+            "7" => wt_robocopy(),
+            "8" => wt_letter(),
+            "9" => wt_label(),
+            "10" => wt_chkdsk_r(),
+            "11" => wt_convert(),
+            "12" => wt_optimize(),
+            "13" => wt_reset_reader(),
+            "14" => wt_wipe_free(),
+            "15" => wt_zero_format(),
+            "B" | "Q" | "" => return,
+            _ => {}
+        }
+    }
+}
+
 // ===================================================================== elevation and main
 fn is_elevated() -> bool {
     unsafe {
@@ -1668,6 +1906,7 @@ fn main() {
         warn("7  Full write + verify test (slow)           ERASES");
         warn("8  Wipe, repartition and format              ERASES");
         good("9  Recover deleted / lost files (any disk)  read-only");
+        info("T  Windows built-in disk tools (health, fsutil, chkdsk, robocopy, cipher, ...)");
         info("Q  Quit");
         let Some(c) = prompt("Choice") else { break };
         // drain any keypresses typed before a test starts so a stray Esc does not abort it
@@ -1682,6 +1921,7 @@ fn main() {
             "7" => full_test(),
             "8" => reformat(None, 0),
             "9" => recovery_menu(),
+            "T" => windows_tools_menu(),
             "Q" => break,
             _ => {}
         }

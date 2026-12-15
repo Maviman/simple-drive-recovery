@@ -37,6 +37,30 @@ PowerShell version: double-click `powershell\DriveDoctor.cmd`. It also writes lo
 | 7 | Full write + verify of every sector (H2testw / f3 equivalent). Reports speed, bad sectors, and real capacity. Can then create a partition limited to the verified-good region | **erased** |
 | 8 | diskpart `clean`, MBR, one primary partition aligned to 4 MiB, quick format FAT32 (<= 32 GB) / exFAT / NTFS, assign letter | **erased** |
 | 9 | Recover deleted / lost files from **any** disk, internal ones included (see below) | read-only |
+| T | Windows built-in disk tools (see below) | depends |
+
+## Windows built-in disk tools (option T)
+
+Wrappers around commands that ship with Windows; each prints the exact command before running it.
+Read-only items accept any disk; items that change something accept only USB/SD/MMC disks.
+
+| # | What | Command |
+|---|------|---------|
+| 1 | Health and reliability counters (temperature, wear, read/write errors; SD/USB usually expose none) | `Get-PhysicalDisk`, `Get-StorageReliabilityCounter` |
+| 2 | File system details: cluster/sector sizes, MFT, dirty bit, NTFS self-healing state | `fsutil fsinfo volumeinfo/sectorinfo/ntfsinfo`, `fsutil dirty query`, `fsutil repair query` |
+| 3 | All volumes, including ones without a drive letter | `Get-Volume`, `mountvol` |
+| 4 | File system check without changes | `chkdsk X: /scan` (NTFS) or `chkdsk X:` |
+| 5 | Read benchmark | `winsat disk -drive X` |
+| 6 | BitLocker status | `manage-bde -status X:` |
+| 7 | Copy everything off a flaky card, retrying bad reads | `robocopy X:\ dest /E /R:2 /W:1 /COPY:DAT /DCOPY:T /XJ /LOG:` |
+| 8 | Assign or change a drive letter | `Set-Partition -NewDriveLetter`, `Add-PartitionAccessPath -AssignDriveLetter` |
+| 9 | Volume label | `Set-Volume -NewFileSystemLabel` |
+| 10 | Repair plus bad-sector scan | `chkdsk X: /r /x` |
+| 11 | FAT32 to NTFS in place, keeping files | `convert X: /FS:NTFS /X` |
+| 12 | Analyze / TRIM / defragment | `Optimize-Volume -Analyze / -ReTrim / -Defrag` |
+| 13 | Restart the drive or card reader (soft replug) | `pnputil /restart-device <PNPDeviceID>` |
+| 14 | Overwrite free space so deleted files cannot be recovered | `cipher /w:X:\` |
+| 15 | Full format with a zero pass (needs `ERASE <n>`) | `format X: /FS:<fs> /P:1` |
 
 ## File recovery (option 9)
 
