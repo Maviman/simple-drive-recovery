@@ -134,7 +134,7 @@ fn fit(s: &str, w: usize) -> String {
     let n = width(s);
     if n <= w { format!("{}{}", s, " ".repeat(w - n)) } else if w == 0 { String::new() } else {
         let mut t: String = s.chars().take(w.saturating_sub(1)).collect();
-        t.push('…');
+        t.push('~');
         t
     }
 }
@@ -169,10 +169,10 @@ fn boxed(f: &mut Frame, top: usize, left: usize, w: usize, h: usize, title: &str
 }
 
 fn title_bar(f: &mut Frame, w: usize, crumb: &str) {
-    let left = format!(" DriveDoctor {}  ›  {}", env!("CARGO_PKG_VERSION"), crumb);
+    let left = format!(" DriveDoctor {}  >  {}", env!("CARGO_PKG_VERSION"), crumb);
     let right = format!("{} ", if is_elevated() { "administrator" } else { "not elevated" });
-    let pad = w.saturating_sub(width(&left) + width(&right));
-    f.at(0, 0, &format!("\x1b[30;46m{}{}{}\x1b[0m", left, " ".repeat(pad), right));
+    let lw = w.saturating_sub(width(&right));
+    f.at(0, 0, &format!("\x1b[30;46m{}{}\x1b[0m", fit(&left, lw), right));
 }
 
 fn status_bar(f: &mut Frame, w: usize, h: usize, text: &str) {
@@ -331,7 +331,7 @@ pub fn run_menu(crumb: &str, sections: &[Section]) -> bool {
                 Act::Quit => return true,
                 Act::Sub(name, f) => {
                     let subs = f();
-                    if run_menu(&format!("{}  ›  {}", crumb, name), &subs) { return true; }
+                    if run_menu(&format!("{}  >  {}", crumb, name), &subs) { return true; }
                 }
                 Act::Gui(g) => { match open_gui(*g, None) { Ok(()) => msg = format!("Opened {}.", g.name()), Err(e) => msg = e } }
                 Act::Run(f) => {
@@ -387,7 +387,7 @@ fn draw_menu(crumb: &str, sections: &[Section], sel: usize, w: usize, h: usize, 
                 let it = flat[*i];
                 let (b, c) = it.risk.badge();
                 let key = format!("{:>2}", it.key);
-                let arrow = if it.gui.is_some() || matches!(it.act, Act::Gui(_)) { "↗" } else if matches!(it.act, Act::Sub(..)) { "›" } else { " " };
+                let arrow = if it.gui.is_some() || matches!(it.act, Act::Gui(_)) { "*" } else if matches!(it.act, Act::Sub(..)) { ">" } else { " " };
                 let tw = lw.saturating_sub(4 + 3 + 12);
                 let title = fit(it.title, tw);
                 let line = if *i == sel {
@@ -408,12 +408,13 @@ fn draw_menu(crumb: &str, sections: &[Section], sel: usize, w: usize, h: usize, 
     boxed(&mut f, 1, dx, dw, list_h + 1, it.title, c);
     let iw = dw.saturating_sub(4);
     let mut r = 3;
-    f.at(r, dx + 2, &format!("\x1b[{}m● {}\x1b[0m", c, match it.risk {
+    let risk_line = match it.risk {
         Risk::Read => "Only reads. Safe on any disk.",
         Risk::Change => "Changes the disk or volume. Files are kept.",
         Risk::Erase => "Erases data on the selected disk. Needs ERASE <n>.",
         Risk::Window => "Opens a Windows window.",
-    }));
+    };
+    f.at(r, dx + 2, &format!("\x1b[{}m{}\x1b[0m", c, fit(&format!("* {}", risk_line), iw)));
     let _ = b;
     r += 2;
     for l in wrap(it.desc, iw) {
@@ -436,11 +437,12 @@ fn draw_menu(crumb: &str, sections: &[Section], sel: usize, w: usize, h: usize, 
     if let Some(g) = gui {
         if r + 1 < list_h {
             f.at(r, dx + 2, "\x1b[90mWindows window\x1b[0m");
-            f.at(r + 1, dx + 2, &format!("\x1b[36m↗ {}\x1b[0m  \x1b[90m({}, press W)\x1b[0m", g.name(), g.exe()));
+            f.at(r + 1, dx + 2, &format!("\x1b[36m{}\x1b[0m", fit(&format!("* {}  (press W)", g.name()), iw)));
+            if r + 2 < list_h { f.at(r + 2, dx + 2, &format!("\x1b[90m{}\x1b[0m", fit(&format!("  {}", g.exe()), iw))); }
         }
     }
     let hint = if !msg.is_empty() { msg.to_string() } else {
-        "↑↓ select   Enter/click run   W open Windows window   key = shortcut   Esc back   Q quit".to_string()
+        "Up/Down select   Enter/click run   W Windows window   key = shortcut   Esc back   Q quit".to_string()
     };
     status_bar(&mut f, w, h, &hint);
     f.flush();
@@ -557,7 +559,7 @@ pub fn pick_disk(title: &str, disks: &[DiskInfo], ok: &dyn Fn(&DiskInfo) -> Resu
         let lw = w;
         let th = disks.len() + 4;
         boxed(&mut f, 1, 0, lw, th, "Disks", "90");
-        f.at(2, 2, &format!("\x1b[90m{:>4}  {:<28} {:<5} {:>10}  {:<5} {:<10} {}\x1b[0m", "Disk", "Name", "Bus", "Size", "Style", "Letters", ""));
+        f.at(2, 2, &format!("\x1b[90m{}\x1b[0m", fit(&format!("{:>4}  {:<28} {:<5} {:>10}  {:<5} {:<10} {}", "Disk", "Name", "Bus", "Size", "Style", "Letters", ""), lw - 4)));
         let mut hits = Vec::new();
         for (i, d) in disks.iter().enumerate() {
             let size = if d.size > 0 { fmt_bytes(d.size) } else { "no media".into() };
@@ -592,11 +594,11 @@ pub fn pick_disk(title: &str, disks: &[DiskInfo], ok: &dyn Fn(&DiskInfo) -> Resu
             f.at(r, 2, &fit(&s, lw - 4));
             r += 1;
         }
-        if vols[sel].is_empty() && r + 1 < dt + dh { f.at(r, 2, "\x1b[90mNo mounted volumes (blank, RAW or unknown file system).\x1b[0m"); r += 1; }
+        if vols[sel].is_empty() && r + 1 < dt + dh { f.at(r, 2, &format!("\x1b[90m{}\x1b[0m", fit("No mounted volumes (blank, RAW or unknown file system).", lw - 4))); r += 1; }
         if let Err(e) = ok(d) {
             if r + 1 < dt + dh { f.at(r + 1, 2, &format!("\x1b[31m{}\x1b[0m", fit(&e, lw - 4))); }
         }
-        status_bar(&mut f, w, h, if msg.is_empty() { "↑↓ select   Enter/click choose   D open Disk Management   Esc cancel" } else { &msg });
+        status_bar(&mut f, w, h, if msg.is_empty() { "Up/Down select   Enter/click choose   D Disk Management   Esc cancel" } else { &msg });
         f.flush();
         msg.clear();
         match read_key() {

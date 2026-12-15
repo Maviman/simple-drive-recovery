@@ -22,9 +22,9 @@ On Windows 10/11 consoles DriveDoctor runs as a full-screen terminal UI: section
 (Drives, Repair, Test, Format and partition, Recover, More), a details pane on the right that shows
 what the highlighted action does and the exact command or IOCTL it runs, and a status bar.
 
-- **↑ ↓ / mouse wheel** move, **Enter** or **click** runs, the shortcut key (1-9, letters) jumps
+- **Up / Down / mouse wheel** move, **Enter** or **click** runs, the shortcut key (1-9, letters) jumps
   straight to an item, **Esc** goes back, **Q** quits.
-- **↗** marks items that have a Windows window. **W** opens it for the highlighted item:
+- **\*** marks items that have a Windows window. **W** opens it for the highlighted item:
   Disk Management (partitions), Optimize Drives (defragment / TRIM), the Format dialog,
   drive Properties > Tools (error checking), Device Manager, BitLocker, Event Viewer, Disk Cleanup,
   Settings > Disks & volumes, QPhotoRec.
