@@ -122,7 +122,12 @@ cp hdd.img hddq.img
 cfg "disk 2 img=$W/hddq.img $HDD
 vol F disk=2 part=1 label=BACKUP free=40" c3a
 run 3a_old_refuses c3a 8 2 Q
-expect 3a_old_refuses "removable-only wipe (8) still refuses a 600 GB external HDD (safety kept)" "looks like an external HDD/SSD"
+expect 3a_old_refuses "option 8 on a 600 GB external HDD: refused with a data-loss warning, no unlock without OVERRIDE" "looks like an external HDD/SSD" "OVERRIDE: THIS LOOKS LIKE A HARD DRIVE" "OF DATA" "Not unlocked" "!Partitioning"
+cp hdd.img hddo.img
+cfg "disk 2 img=$W/hddo.img $HDD
+vol F disk=2 part=1 label=BACKUP free=40" c3a2
+run 3a_override c3a2 8 2 "OVERRIDE 2" "ERASE 2" 3 "" Q
+expect 3a_override "option 8 override: OVERRIDE 2 unlocks, reminder at ERASE, then it formats" "UNLOCKED for this session" "REMINDER: this disk was unlocked" "Format complete"
 run 3a_wipe_hdd c3a H 2 1 "ERASE 2" 2 1 MYDATA Q
 expect 3a_wipe_hdd "wipe the external HDD from the app: quick wipe, GPT, NTFS, gets a letter" "Partitioning \(GPT\) and formatting as NTFS" "Format complete" "NTFS +label 'MYDATA'"
 python3 -c "import sys;f=open('$W/hddq.img','rb');f.seek(512);h=f.read(8);f.seek(4<<20);b=f.read(11);sys.exit(0 if h==b'EFI PART' and b[3:11]==b'NTFS    ' else 1)" || { FAIL=$((FAIL+1)); RESULTS+=("FAIL  3a_layout: image does not hold GPT + NTFS at 4 MiB"); }

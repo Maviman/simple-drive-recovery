@@ -239,6 +239,53 @@ const LARGE_DISK_WARN: u64 = 512 * GIB;
 /// external HDDs/SSDs and refused unless started with --allow-large-fixed.
 const FIXED_MEDIA_LIMIT: u64 = 256 * GIB;
 static mut ALLOW_LARGE_FIXED: bool = false;
+/// Disks the user unlocked in this session with "OVERRIDE <n>": (number, serial, size).
+static OVERRIDES: std::sync::Mutex<Vec<(u32, String, u64)>> = std::sync::Mutex::new(Vec::new());
+
+fn overridden(d: &DiskInfo) -> bool {
+    OVERRIDES.lock().map(|v| v.iter().any(|(n, s, z)| *n == d.num && *s == d.serial && *z == d.size)).unwrap_or(false)
+}
+
+/// The 256 GiB fixed-media refusal can be lifted for one disk, after a full data-loss warning.
+/// The Windows disk, page files, Windows installs and the running exe are never overridable.
+fn overridable(n: u32) -> bool {
+    match get_disk(n) {
+        Some(d) => d.size > 0 && allowed_bus(d.bus) && !d.is_removable() && d.size > FIXED_MEDIA_LIMIT && not_system_disk(d).is_ok(),
+        None => false,
+    }
+}
+
+fn offer_override(n: u32) -> bool {
+    let Some(d) = get_disk(n) else { return false };
+    println!();
+    bad("################################################################################");
+    bad("##   OVERRIDE: THIS LOOKS LIKE A HARD DRIVE / SSD, NOT A CARD OR THUMB DRIVE   ##");
+    bad("################################################################################");
+    bad(&format!("Disk {}: {}  [{}]  {}  serial {}", d.num, d.name(), bus_name(d.bus), fmt_bytes(d.size), if d.serial.is_empty() { "-" } else { &d.serial }));
+    bad("It reports FIXED media and is larger than 256 GiB: external HDDs and SSDs look exactly like this,");
+    bad("and they usually hold backups and projects.");
+    let mut total_used = 0u64;
+    if d.letters.is_empty() { bad("No mounted volumes (data may still be on it: browse it with B first)."); }
+    for (l, _) in &d.letters {
+        match volume_info(*l) {
+            Some(v) if !v.fs.is_empty() => {
+                let used = v.total.saturating_sub(v.free);
+                total_used += used;
+                bad(&format!("  {}:  {}  '{}'  {} OF DATA ({} total)", l, v.fs, v.label, fmt_bytes(used), fmt_bytes(v.total)));
+            }
+            _ => bad(&format!("  {}:  RAW / unreadable (may still hold data)", l)),
+        }
+    }
+    if total_used > 0 { bad(&format!("ALL {} WILL BE PERMANENTLY DELETED by option 8 and the write tests 6/7.", fmt_bytes(total_used))); }
+    bad("Erase tests overwrite every sector: nothing is recoverable afterwards, not even with the deep scan.");
+    warn("The override lasts until DriveDoctor closes and only for this disk. You still type ERASE <n> later.");
+    let expect = format!("OVERRIDE {}", n);
+    let a = prompt(&format!("Type '{}' to unlock disk {} (anything else cancels)", expect, n)).unwrap_or_default();
+    if a.trim() != expect { warn("Not unlocked."); return false; }
+    if let Ok(mut v) = OVERRIDES.lock() { v.push((d.num, d.serial.clone(), d.size)); }
+    bad(&format!("Disk {} UNLOCKED for this session.", n));
+    true
+}
 
 // ===================================================================== handles and buffers
 struct Handle(HANDLE);
@@ -356,7 +403,7 @@ impl DiskInfo {
     }
     fn is_removable(&self) -> bool { self.removable_media || self.media_type == 11 }
     fn blocked_as_fixed(&self) -> bool {
-        !self.is_removable() && self.size > FIXED_MEDIA_LIMIT && !unsafe { ALLOW_LARGE_FIXED }
+        !self.is_removable() && self.size > FIXED_MEDIA_LIMIT && !unsafe { ALLOW_LARGE_FIXED } && !overridden(self)
     }
     fn sector_size(&self) -> u64 {
         let s = self.sector as u64;
@@ -493,7 +540,7 @@ fn assert_safe(n: u32) -> Result<DiskInfo, String> {
     let d = get_disk(n).ok_or(format!("Disk {} not found.", n))?;
     if d.blocked_as_fixed() {
         return Err(format!(
-            "Disk {} ({}, {}) reports fixed media and is larger than 256 GiB: this looks like an external HDD/SSD, not a card or thumb drive. Refusing. (Start with --allow-large-fixed to override.)",
+            "Disk {} ({}, {}) reports fixed media and is larger than 256 GiB: this looks like an external HDD/SSD, not a card or thumb drive. Refusing (it can be unlocked with OVERRIDE after a data-loss warning).",
             n, d.name(), fmt_bytes(d.size)));
     }
     if !allowed_bus(d.bus) {
@@ -566,7 +613,7 @@ fn show_disks() -> Vec<DiskInfo> {
         println!("  {:>4}  {:<30} {:<4} {:>10}  {:<5} {:<9} {:<8} {}",
             d.num, name, bus_name(d.bus), size, d.style_str(), d.read_only, d.offline, d.letters_str());
         if d.blocked_as_fixed() {
-            warn(&format!("      ^ disk {} reports fixed media and is over 256 GiB (external HDD/SSD?): DriveDoctor will refuse it.", d.num));
+            warn(&format!("      ^ disk {} reports fixed media and is over 256 GiB (external HDD/SSD?): refused unless you unlock it with OVERRIDE.", d.num));
         } else if !d.is_removable() {
             info(&format!("      ^ disk {} reports fixed media (normal for some USB sticks; external drives also look like this).", d.num));
         }
@@ -586,7 +633,7 @@ fn take_preselected_disk() -> Option<u32> { unsafe { let v = PRESELECT_DISK; PRE
 
 fn select_disk() -> Option<DiskInfo> {
     if let Some(n) = take_preselected_disk() {
-        return match assert_safe(n) {
+        return match safe_or_override(n) {
             Ok(d) => { info(&format!("Disk {}: {}  [{}]  {}  {}", d.num, d.name(), bus_name(d.bus), fmt_bytes(d.size), d.letters_str())); Some(d) }
             Err(e) => { bad(&e); None }
         };
@@ -594,9 +641,10 @@ fn select_disk() -> Option<DiskInfo> {
     if tui::available() {
         let disks = candidate_disks();
         if disks.is_empty() { show_disks(); return None; }
-        let checks: Vec<(u32, Result<(), String>)> = disks.iter().map(|d| (d.num, if d.size == 0 { Err(format!("Disk {} has no media.", d.num)) } else { assert_safe(d.num).map(|_| ()) })).collect();
+        // overridable disks stay pickable: choosing one opens the override warning
+        let checks: Vec<(u32, Result<(), String>)> = disks.iter().map(|d| (d.num, if d.size == 0 { Err(format!("Disk {} has no media.", d.num)) } else if overridable(d.num) { Ok(()) } else { assert_safe(d.num).map(|_| ()) })).collect();
         let i = tui::pick_disk("Choose a removable disk (USB / SD / MMC)", &disks, &|d| checks.iter().find(|c| c.0 == d.num).map(|c| c.1.clone()).unwrap_or(Ok(())))?;
-        let d = assert_safe(disks[i].num).ok()?;
+        let d = match safe_or_override(disks[i].num) { Ok(d) => d, Err(e) => { bad(&e); return None; } };
         info(&format!("Disk {}: {}  [{}]  {}  {}", d.num, d.name(), bus_name(d.bus), fmt_bytes(d.size), d.letters_str()));
         return Some(d);
     }
@@ -606,10 +654,21 @@ fn select_disk() -> Option<DiskInfo> {
     if ans.is_empty() { return None; }
     let n: u32 = match ans.parse() { Ok(n) => n, Err(_) => { warn("Not a number."); return None; } };
     if !disks.iter().any(|d| d.num == n) { bad(&format!("Disk {} is not in the removable list. Refusing.", n)); return None; }
-    match assert_safe(n) {
+    match safe_or_override(n) {
         Ok(d) if d.size == 0 => { warn(&format!("Disk {} has no media.", n)); None }
         Ok(d) => Some(d),
         Err(e) => { bad(&e); None }
+    }
+}
+
+/// assert_safe, but a refused large fixed disk gets the override warning instead of a flat no.
+fn safe_or_override(n: u32) -> Result<DiskInfo, String> {
+    match assert_safe(n) {
+        Err(e) if overridable(n) => {
+            bad(&e);
+            if offer_override(n) { assert_safe(n) } else { Err("Cancelled.".into()) }
+        }
+        r => r,
     }
 }
 
@@ -627,6 +686,9 @@ fn confirm_destructive(d: &DiskInfo, action: &str) -> bool {
     if d.size > LARGE_DISK_WARN {
         warn("This disk reports more than 512 GB. That is unusual for an SD card or thumb drive: it may be an");
         warn("external SSD/HDD, or a fake-capacity card (those often claim 1-2 TB). Double-check before continuing.");
+    }
+    if overridden(d) {
+        bad("REMINDER: this disk was unlocked with OVERRIDE. It is not a card or thumb drive.");
     }
     let expect = format!("ERASE {}", d.num);
     let ans = prompt(&format!("Type '{}' to continue", expect)).unwrap_or_default();
