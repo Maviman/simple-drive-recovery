@@ -1,6 +1,6 @@
 # simple-drive-recovery: DriveDoctor
 
-Diagnostic and repair tool for SD cards and USB thumb drives on Windows 10/11.
+Diagnostic, repair and file recovery tool for SD cards, USB thumb drives and disks on Windows 10/11.
 `drivedoctor.exe` is a single standalone Rust executable (no crates, no runtime). A PowerShell version with the same features is in `powershell/`.
 
 ## Build and run
@@ -8,6 +8,7 @@ Diagnostic and repair tool for SD cards and USB thumb drives on Windows 10/11.
     cargo build --release
     target\release\drivedoctor.exe          # interactive menu, asks for admin rights
     target\release\drivedoctor.exe --list   # print removable drives and exit (read-only)
+    target\release\drivedoctor.exe --undelete-image card.img   # recover files from a disk image
 
 Builds with the MSVC or GNU Windows toolchain. It's a terminal program: double-click `drivedoctor.exe` and it opens in its own console window, titled "DriveDoctor", with a retro thumb-drive icon. The icon and version info come from `resources/` (prebuilt, so no resource compiler is needed; regenerate with `resources/build-resources.sh`).
 
@@ -35,6 +36,82 @@ PowerShell version: double-click `powershell\DriveDoctor.cmd`. It also writes lo
 | 6 | Quick fake-capacity probe: 64 KiB blocks on a power-of-two grid (>= 256 points) across the reported size, written then read back | **erased** |
 | 7 | Full write + verify of every sector (H2testw / f3 equivalent). Reports speed, bad sectors, and real capacity. Can then create a partition limited to the verified-good region | **erased** |
 | 8 | diskpart `clean`, MBR, one primary partition aligned to 4 MiB, quick format FAT32 (<= 32 GB) / exFAT / NTFS, assign letter | **erased** |
+| 9 | Recover deleted / lost files from **any** disk, internal ones included (see below) | read-only |
+| T | Windows built-in disk tools (see below) | depends |
+
+## Windows built-in disk tools (option T)
+
+Wrappers around commands that ship with Windows; each prints the exact command before running it.
+Read-only items accept any disk; items that change something accept only USB/SD/MMC disks.
+
+| # | What | Command |
+|---|------|---------|
+| 1 | Health and reliability counters (temperature, wear, read/write errors; SD/USB usually expose none) | `Get-PhysicalDisk`, `Get-StorageReliabilityCounter` |
+| 2 | File system details: cluster/sector sizes, MFT, dirty bit, NTFS self-healing state | `fsutil fsinfo volumeinfo/sectorinfo/ntfsinfo`, `fsutil dirty query`, `fsutil repair query` |
+| 3 | All volumes, including ones without a drive letter | `Get-Volume`, `mountvol` |
+| 4 | File system check without changes | `chkdsk X: /scan` (NTFS) or `chkdsk X:` |
+| 5 | Read benchmark | `winsat disk -drive X` |
+| 6 | BitLocker status | `manage-bde -status X:` |
+| 7 | Copy everything off a flaky card, retrying bad reads | `robocopy X:\ dest /E /R:2 /W:1 /COPY:DAT /DCOPY:T /XJ /LOG:` |
+| 8 | Assign or change a drive letter | `Set-Partition -NewDriveLetter`, `Add-PartitionAccessPath -AssignDriveLetter` |
+| 9 | Volume label | `Set-Volume -NewFileSystemLabel` |
+| 10 | Repair plus bad-sector scan | `chkdsk X: /r /x` |
+| 11 | FAT32 to NTFS in place, keeping files | `convert X: /FS:NTFS /X` |
+| 12 | Analyze / TRIM / defragment | `Optimize-Volume -Analyze / -ReTrim / -Defrag` |
+| 13 | Restart the drive or card reader (soft replug) | `pnputil /restart-device <PNPDeviceID>` |
+| 14 | Overwrite free space so deleted files cannot be recovered | `cipher /w:X:\` |
+| 15 | Full format with a zero pass (needs `ERASE <n>`) | `format X: /FS:<fs> /P:1` |
+
+## File recovery (option 9)
+
+The source disk is opened read-only (`GENERIC_READ`), and recovered files must go to a folder on a
+different physical disk: DriveDoctor refuses an output path on the source disk, since writing there
+overwrites the very clusters being recovered. Stop using the drive as soon as you notice the loss.
+
+| # | Tool | Best for |
+|---|------|----------|
+| 1 | Built-in undelete | Deleted files and folders on FAT12/16/32, exFAT and NTFS **with their names and folder structure**, Recycle Bin contents with their original paths, and a deep scan for quick-formatted drives and deleted partitions |
+| 2 | [Windows File Recovery](https://support.microsoft.com/en-us/help/4538642) (`winfr`, Microsoft Store) | NTFS `/regular` and `/extensive`. On FAT/exFAT it only has signature mode, so names are mostly lost |
+| 3 | [PhotoRec](https://www.cgsecurity.org/wiki/TestDisk_Download) | Signature carving (~480 file types). Works on formatted, corrupted or RAW media. No names or folders |
+| 4 | [TestDisk](https://www.cgsecurity.org/wiki/TestDisk_Download) | Finding and rewriting lost partition tables, browsing deleted files. *Write* changes the disk |
+| 5 | Image a disk | Copies a failing card to an image file once (bad sectors become zeros), so the recovery reads the image instead of stressing the card |
+| 6 | Built-in undelete on an image | Same as 1, on a `.img`/`.dd`/`.bin` raw image |
+
+PhotoRec/TestDisk are found next to `drivedoctor.exe`, in an extracted `testdisk-7.x` folder next to
+it, or on `PATH`; `winfr` is found on `PATH` (the Store app installs an alias). If missing, DriveDoctor
+offers to open the download page.
+
+### How the built-in undelete works
+
+| File system | What deletion leaves behind | How DriveDoctor gets it back |
+|---|---|---|
+| FAT12/16/32 | Directory entry's first byte set to `0xE5`, FAT chain zeroed; long-name entries also marked `0xE5` | Rebuilds long names (the lost first character of the 8.3 name is recovered from the LFN checksum); reads `size` bytes from the start cluster, taking only clusters that are still free (the standard FAT undelete assumption: files on cards are almost always contiguous). Deleted folders are followed too |
+| exFAT | InUse bit cleared in the entry set, allocation bitmap cleared; the FAT chain is untouched | Files flagged *NoFatChain* (most files on cards) come back exactly; others use the surviving FAT chain. Clusters the bitmap shows as reused are reported |
+| NTFS | MFT record's in-use flag cleared, `$Bitmap` bits cleared; data runs stay in the record | Reads the whole `$MFT`, rebuilds paths from parent references (deleted folders included), follows the data runs (fragmented files work, extension records are merged), small files come straight from the MFT record. Reused clusters are checked against `$Bitmap` |
+| Recycle Bin | `$RECYCLE.BIN\<SID>\$Rxxxxxx.ext` holds the file, `$Ixxxxxx.ext` its original path | Listed as `RecycleBin/<original path>` |
+
+**Deep scan** (offered automatically when the quick scan finds nothing, or on request) reads the whole
+disk once and looks at every sector for:
+
+- boot sectors not covered by the partition table: deleted partitions, a wiped MBR, or an NTFS volume
+  whose first sector is gone (found through the backup boot sector at the end of the volume). These
+  volumes are walked like normal ones, live files included.
+- NTFS FILE records outside the live MFT: what is left of the old MFT after a quick format.
+- FAT directory sectors and exFAT directory entry sets that no longer belong to the live file system:
+  after a quick format all subfolders (DCIM etc.) are usually still there. The old cluster geometry is
+  inferred from the `.` entries, so it works even when the new format used a different cluster size.
+
+Every file gets a condition: **good** (located with certainty), **likely** (contiguous assumption),
+**overwritten** (some clusters now belong to other files; recovered anyway, expect damage) or **no data**.
+The output folder gets `recovery_report.csv` with the condition, how it was found and the source offset.
+
+Limits: a full (not quick) format or `diskpart clean all` zeroes everything; TRIM on SSDs erases
+deleted blocks within seconds, so internal SSD recovery rarely works; files written in many fragments on
+FAT come back wrong (use PhotoRec); NTFS-compressed files are saved raw; EFS-encrypted files are skipped.
+
+The engine (`src/recover.rs`) is pure `std` and is tested on Linux against real FAT12/16/32, exFAT and
+NTFS images with deleted files, deleted folders, quick formats and wiped boot sectors:
+`sudo tools/test_undelete.sh`.
 
 ### How the fake-capacity detection works
 
@@ -68,7 +145,7 @@ mass-production tools can sometimes reflash it).
 
 ## Rust vs PowerShell version
 
-Same menu, safety rails and fake-capacity algorithm. The Rust build enumerates disks with IOCTLs
+Same menu, safety rails and fake-capacity algorithm, except file recovery (option 9), which is in the Rust build only. The Rust build enumerates disks with IOCTLs
 (`IOCTL_STORAGE_QUERY_PROPERTY`, `IOCTL_DISK_GET_DRIVE_LAYOUT_EX`, ...) instead of `Get-Disk`, also refuses
 any disk with a volume containing `\Windows\System32\ntoskrnl.exe`, skips SMART counters (flash media
 essentially never exposes them), and adds `--list`. Both still call diskpart, chkdsk and wevtutil.
