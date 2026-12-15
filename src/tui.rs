@@ -50,7 +50,7 @@ pub fn leave() {
 }
 
 /// Window size (columns, rows) and the buffer row the window starts at.
-fn size() -> (usize, usize, i16) {
+pub fn term_size() -> (usize, usize, i16) {
     let mut b = [0u8; 22];
     unsafe {
         let h = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -69,7 +69,7 @@ fn size() -> (usize, usize, i16) {
 pub enum Key { Up, Down, Left, Right, Enter, Esc, Tab, Home, End, PgUp, PgDn, Char(char), Click(usize, usize, bool), Resize }
 
 pub fn read_key() -> Key {
-    let (_, _, top) = size();
+    let (_, _, top) = term_size();
     unsafe {
         let h = GetStdHandle(STD_INPUT_HANDLE);
         loop {
@@ -118,19 +118,19 @@ pub fn any_key(msg: &str) {
 }
 
 // ===================================================================== drawing helpers
-struct Frame { s: String }
+pub struct Frame { s: String }
 
 impl Frame {
-    fn new() -> Frame { Frame { s: String::from("\x1b[0m\x1b[H\x1b[2J") } }
-    fn at(&mut self, row: usize, col: usize, text: &str) {
+    pub fn new() -> Frame { Frame { s: String::from("\x1b[0m\x1b[H\x1b[2J") } }
+    pub fn at(&mut self, row: usize, col: usize, text: &str) {
         self.s.push_str(&format!("\x1b[{};{}H{}", row + 1, col + 1, text));
     }
-    fn flush(&self) { out(&self.s); }
+    pub fn flush(&self) { out(&self.s); }
 }
 
 fn width(s: &str) -> usize { s.chars().count() }
 
-fn fit(s: &str, w: usize) -> String {
+pub fn fit(s: &str, w: usize) -> String {
     let n = width(s);
     if n <= w { format!("{}{}", s, " ".repeat(w - n)) } else if w == 0 { String::new() } else {
         let mut t: String = s.chars().take(w.saturating_sub(1)).collect();
@@ -155,7 +155,7 @@ fn wrap(text: &str, w: usize) -> Vec<String> {
     lines
 }
 
-fn boxed(f: &mut Frame, top: usize, left: usize, w: usize, h: usize, title: &str, color: &str) {
+pub fn boxed(f: &mut Frame, top: usize, left: usize, w: usize, h: usize, title: &str, color: &str) {
     let inner = w.saturating_sub(2);
     let t = if title.is_empty() { "─".repeat(inner) } else {
         let tt = format!(" {} ", title);
@@ -168,14 +168,14 @@ fn boxed(f: &mut Frame, top: usize, left: usize, w: usize, h: usize, title: &str
     f.at(top + h - 1, left, &format!("\x1b[{}m└{}┘\x1b[0m", color, "─".repeat(inner)));
 }
 
-fn title_bar(f: &mut Frame, w: usize, crumb: &str) {
+pub fn title_bar(f: &mut Frame, w: usize, crumb: &str) {
     let left = format!(" DriveDoctor {}  >  {}", env!("CARGO_PKG_VERSION"), crumb);
     let right = format!("{} ", if is_elevated() { "administrator" } else { "not elevated" });
     let lw = w.saturating_sub(width(&right));
     f.at(0, 0, &format!("\x1b[30;46m{}{}\x1b[0m", fit(&left, lw), right));
 }
 
-fn status_bar(f: &mut Frame, w: usize, h: usize, text: &str) {
+pub fn status_bar(f: &mut Frame, w: usize, h: usize, text: &str) {
     f.at(h - 1, 0, &format!("\x1b[30;47m{}\x1b[0m", fit(&format!(" {}", text), w)));
 }
 
@@ -295,7 +295,7 @@ pub fn run_menu(crumb: &str, sections: &[Section]) -> bool {
     let mut sel = 0usize;
     let mut msg = String::new();
     loop {
-        let (w, h, _) = size();
+        let (w, h, _) = term_size();
         let rows = draw_menu(crumb, sections, sel, w, h, &msg);
         msg.clear();
         let k = read_key();
@@ -460,7 +460,7 @@ fn gate(it: &Item) -> Gate {
     opts.push(("Cancel".into(), Gate::Cancel));
     let mut sel = 0usize;
     loop {
-        let (w, h, _) = size();
+        let (w, h, _) = term_size();
         let bw = 70.min(w - 4);
         let text = if it.risk == Risk::Erase {
             "This ERASES data. DriveDoctor only accepts USB/SD/MMC disks for it and asks you to type ERASE <disk number> before anything is written."
@@ -513,7 +513,7 @@ pub fn choose(title: &str, labels: &[String]) -> Option<usize> {
     if !was { enter(); }
     let mut sel = 0;
     let r = loop {
-        let (w, h, _) = size();
+        let (w, h, _) = term_size();
         let bw = (labels.iter().map(|l| width(l)).max().unwrap_or(20) + 8).clamp(40, w - 4);
         let bh = (labels.len() + 4).min(h - 2);
         let top = (h - bh) / 2;
@@ -553,7 +553,7 @@ pub fn pick_disk(title: &str, disks: &[DiskInfo], ok: &dyn Fn(&DiskInfo) -> Resu
     let mut sel = 0;
     let mut msg = String::new();
     let r = loop {
-        let (w, h, _) = size();
+        let (w, h, _) = term_size();
         let mut f = Frame::new();
         title_bar(&mut f, w, title);
         let lw = w;

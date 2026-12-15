@@ -36,6 +36,7 @@ use std::time::Instant;
 
 mod recover;
 mod tui;
+mod diag;
 
 // ===================================================================== Win32 FFI
 type HANDLE = *mut c_void;
@@ -550,7 +551,22 @@ fn show_disks() -> Vec<DiskInfo> {
     disks
 }
 
+static mut PRESELECT_DISK: Option<u32> = None;
+static mut PRESELECT_LETTER: Option<char> = None;
+
+/// Points the next disk / volume prompt at a given disk (used by the diagnosis fixes).
+fn preselect(disk: Option<u32>, letter: Option<char>) {
+    unsafe { PRESELECT_DISK = disk; PRESELECT_LETTER = letter; }
+}
+fn take_preselected_disk() -> Option<u32> { unsafe { let v = PRESELECT_DISK; PRESELECT_DISK = None; v } }
+
 fn select_disk() -> Option<DiskInfo> {
+    if let Some(n) = take_preselected_disk() {
+        return match assert_safe(n) {
+            Ok(d) => { info(&format!("Disk {}: {}  [{}]  {}  {}", d.num, d.name(), bus_name(d.bus), fmt_bytes(d.size), d.letters_str())); Some(d) }
+            Err(e) => { bad(&e); None }
+        };
+    }
     if tui::available() {
         let disks = candidate_disks();
         if disks.is_empty() { show_disks(); return None; }
@@ -1349,6 +1365,9 @@ const PHOTOREC_URL: &str = "https://www.cgsecurity.org/wiki/TestDisk_Download";
 
 /// Any disk, internal ones included: recovery only reads the source.
 fn select_source_disk() -> Option<DiskInfo> {
+    if let Some(n) = take_preselected_disk() {
+        if let Some(d) = get_disk(n) { info(&format!("Disk {}: {}  [{}]  {}  {}", d.num, d.name(), bus_name(d.bus), fmt_bytes(d.size), d.letters_str())); return Some(d); }
+    }
     let disks = all_disks();
     let sys = system_letter();
     if tui::available() {
@@ -1642,6 +1661,9 @@ fn run_ps(script: &str) -> i32 {
 
 /// Picks one drive letter of a disk (asks when there are several).
 fn pick_letter(d: &DiskInfo) -> Option<char> {
+    if let Some(l) = unsafe { PRESELECT_LETTER } {
+        if d.letters.iter().any(|x| x.0 == l) { return Some(l); }
+    }
     if d.letters.is_empty() {
         warn("This disk has no mounted volume with a drive letter (use 'Assign a drive letter' first).");
         return None;
@@ -1860,6 +1882,8 @@ fn main_sections() -> Vec<tui::Section> {
     use tui::{item, Act, Gui, Risk, Section};
     vec![
         Section { title: "Drives", items: vec![
+            item("G", "Diagnose a drive", Risk::Read, "state, write protection, partitions, file systems, dirty bit, health counters, event log, read sample",
+                "Runs every read-only check on one disk, shows the raw results with OK / WARN / FAIL per check, then lists fixes for what it found. Tick the fixes you want and DriveDoctor runs them on that disk (anything that changes or erases data still asks first).", None, Act::Run(diag::diagnose)),
             item("1", "List removable drives", Risk::Read, "IOCTL_STORAGE_QUERY_PROPERTY, IOCTL_DISK_GET_DRIVE_LAYOUT_EX",
                 "USB, SD and MMC disks with size, partition style, read-only/offline state and drive letters.", Some(Gui::DisksSettings), Act::Run(|| { show_disks(); })),
             item("2", "Details and health report", Risk::Read, "IOCTLs, registry StorageDevicePolicies, wevtutil (disk errors, 7 days)",
@@ -2039,6 +2063,7 @@ fn main() {
         warn("6  Quick fake-capacity probe (~1 min)        ERASES");
         warn("7  Full write + verify test (slow)           ERASES");
         warn("8  Wipe, repartition and format              ERASES");
+        good("G  Diagnose a drive (report + pick fixes)    read-only");
         good("9  Recover deleted / lost files (any disk)  read-only");
         info("T  Windows built-in disk tools (health, fsutil, chkdsk, robocopy, cipher, ...)");
         info("Q  Quit");
@@ -2055,6 +2080,7 @@ fn main() {
             "7" => full_test(),
             "8" => reformat(None, 0),
             "9" => recovery_menu(),
+            "G" => diag::diagnose(),
             "T" => windows_tools_menu(),
             "Q" => break,
             _ => {}

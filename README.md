@@ -35,6 +35,22 @@ what the highlighted action does and the exact command or IOCTL it runs, and a s
 
 Consoles without VT support fall back to the numbered menu of 1.x.
 
+## Diagnose a drive (G)
+
+Runs every read-only check on one disk and shows the raw results with **OK / INFO / WARN / FAIL**:
+device identity, capacity plausibility, disk read-only/offline attributes, the registry WriteProtect
+policy, partition table, 4 MiB alignment, unallocated space, partitions running past the end of the
+disk, each volume's file system, free space and dirty bit (`FSCTL_IS_VOLUME_DIRTY`), health and
+reliability counters (`Get-PhysicalDisk`), disk driver errors in the System log, and a scattered raw
+read sample (64 MiB quick, 1 GiB thorough; thorough also runs a read-only `chkdsk` per volume).
+
+Below the results is a checklist of fixes derived from the findings (clear read-only, chkdsk /f or /r,
+recover files first, image the disk, surface scan, reformat, fake-capacity probe, assign a letter,
+restart the reader...). Tick with **Space**, **Enter** runs the ticked ones on that disk, then the
+diagnosis runs again. Fixes that change data ask Y / W (open the Windows window instead) / N first;
+erasing fixes still need `ERASE <n>`; fixes that need a removable disk are disabled on internal ones.
+**S** saves the report as text in `logs\`.
+
 ## Safety rails
 
 - Only disks with bus type **USB, SD or MMC** are listed or accepted.
